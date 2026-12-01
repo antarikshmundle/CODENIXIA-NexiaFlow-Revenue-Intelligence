@@ -21,6 +21,7 @@ from app.config import Config
 
 LEAD_SCORES: tuple[str, ...] = ("Hot", "Warm", "Cold")
 LEAD_STATUSES: tuple[str, ...] = ("New", "Contacted", "Qualified", "Closed")
+HANDOFF_STATUSES: tuple[str, ...] = ("Pending", "In Progress", "Resolved")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS leads (
@@ -383,3 +384,25 @@ def insert_handoff_request(user_name: str, user_email: str, question: str) -> in
 def get_all_handoff_requests() -> list[dict]:
     """Return all handoff requests, newest first (ordered by id DESC)."""
     return _fetch_all("SELECT * FROM handoff_requests ORDER BY id DESC")
+
+
+def update_handoff_status(handoff_id: int, new_status: str) -> bool:
+    """Update the status of a human handoff request.
+
+    Args:
+        handoff_id: Id of the handoff request to update.
+        new_status: One of 'Pending', 'In Progress', 'Resolved'.
+
+    Returns:
+        True if a request was updated, False if no request has that id.
+
+    Raises:
+        ValueError: If `new_status` is not a valid handoff status.
+    """
+    if new_status not in HANDOFF_STATUSES:
+        raise ValueError(f"Invalid handoff status '{new_status}'. Expected one of {HANDOFF_STATUSES}.")
+    with closing(_get_connection()) as conn, conn:
+        cursor = conn.execute(
+            "UPDATE handoff_requests SET status = ? WHERE id = ?", (new_status, handoff_id)
+        )
+        return cursor.rowcount > 0

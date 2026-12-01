@@ -17,3 +17,5 @@ data/*.sqlite
 
 # OS files
 .DS_Store
+
+.vscode/
