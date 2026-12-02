@@ -4,7 +4,7 @@ An AI-powered business automation assistant for **NexiaFlow Solutions** (a ficti
 and automation consultancy), built for the Codenixia *AI-Powered Business Automation
 Assistant* assessment.
 
-**Stack:** Python 3.11+ · Streamlit · Google Gemini (`gemini-2.5-flash` via `google-genai`) ·
+**Stack:** Python 3.11+ · Streamlit · Google Gemini (`gemini-3.5-flash-lite` by default, via `google-genai`) ·
 SQLite · Pydantic · smtplib · pytest
 
 > Architecture diagrams and design details: **[architecture.md](architecture.md)** ·
@@ -43,7 +43,7 @@ follow-up draft → owner approval → email → admin dashboard**
 | Technology | Why |
 |---|---|
 | Streamlit | One Python codebase for a chat UI, forms and an admin dashboard; free public hosting. |
-| Gemini 2.5 Flash (`google-genai`) | Fast, low-cost, supports JSON schema output (`response_schema`) for reliable typed results. |
+| Gemini (`gemini-3.5-flash-lite`, configurable via `GEMINI_MODEL`; `google-genai`) | Fast, low-cost, supports JSON schema output (`response_schema`) for reliable typed results. |
 | Pydantic | Defines and validates LLM output schemas and all customer input. |
 | SQLite (`sqlite3`) | Zero-setup relational storage with transactions; enough for a single-instance demo. |
 | smtplib | Standard-library email with STARTTLS; no extra service needed. |
@@ -57,13 +57,14 @@ easy to explain.
 
 ```text
 Customer ─► Streamlit (app/main.py)
-              ├─ AI Business Assistant ─► Gemini (KB-grounded JSON) ─► detail merge
+              ├─ AI Business Assistant ─► usage limits (session + daily) ─► Gemini (KB-grounded JSON)
+              │     │   └─► price grounding (unsupported prices replaced) ─► detail merge
               │     ├─ Chat-to-Quote ─► quote form (prefilled, customer submits)
-              │     └─ Human Handoff ─► SQLite (summary + transcript)
+              │     └─ Human Handoff ─► dialog form ─► SQLite (summary + transcript)
               └─ Quote form ─► validation ─► LeadScorer ─► SQLite (atomic) ─► SMTP notifications
-Owner ─► Admin Dashboard (app/admin_view.py)
-              ├─ lead inspector, qualification breakdown, conversation
-              ├─ proposal draft ─► follow-up draft ─► APPROVE ─► send once
+Owner ─► Admin Dashboard (app/admin_view.py, password-protected)
+              ├─ lead list + SQL KPIs, lead inspector, qualification breakdown, conversation
+              ├─ proposal draft ─► follow-up draft ─► APPROVE ─► send once (stale-send recovery)
               └─ handoff inspector, activity timeline
 ```
 
@@ -78,6 +79,8 @@ chat-bot/
 │   ├── admin_view.py    # Admin dashboard: auth, inspectors, draft/approval workflow
 │   ├── ui_common.py     # navigation + safe (literal) rendering helpers
 │   ├── agent.py         # BusinessAssistant: grounded multi-turn Gemini chat + extraction
+│   ├── gemini_support.py # Gemini usage limits (session + daily) and safe API error descriptions
+│   ├── grounding.py     # price parser; replaces unsupported prices/discounts in chat replies
 │   ├── conversation.py  # detail normalisation, merging, missing fields, transcript JSON
 │   ├── automation.py    # process_new_lead pipeline, emails, approved follow-up sending
 │   ├── revenue_ai.py    # proposal / follow-up drafts with price-grounding guard
@@ -85,10 +88,10 @@ chat-bot/
 │   ├── qualifier.py     # deprecated wrapper delegating to scorer.py
 │   ├── catalog.py       # services, prices, delivery times, form options (from the KB)
 │   ├── validation.py    # server-side input validation and limits
-│   ├── database.py      # SQLite schema, migrations, transactions, CRUD
-│   └── config.py        # env / st.secrets configuration, admin password policy
+│   ├── database.py      # SQLite schema, migrations, transactions, CRUD, usage counter
+│   └── config.py        # env / st.secrets / .env configuration, admin password policy
 ├── knowledge_base/company_info.md   # authoritative business facts
-├── tests/               # 126 offline pytest tests (logic + Streamlit AppTest UI flows)
+├── tests/               # 277 offline pytest tests (logic + Streamlit AppTest UI flows)
 ├── .streamlit/config.toml
 ├── .env.example  requirements.txt  architecture.md  DEMO.md  README.md
 └── data/                # SQLite database (git-ignored, created automatically)
@@ -127,7 +130,10 @@ Settings come from environment variables / `.env` first, then Streamlit secrets.
 | `APP_ENV` | `production` | Set `development` locally. In production the admin dashboard is **locked** unless `ADMIN_PASSWORD` is strong. |
 | `ADMIN_PASSWORD` | — | Production: required, ≥ 10 characters, not a common/default password. Development: empty falls back to `admin123` (local only). |
 | `GEMINI_API_KEY` | — | From [Google AI Studio](https://aistudio.google.com/app/apikey). Without it the app runs and the assistant clearly says AI is not configured. |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Optional. Gemini model used for chat and drafts. (`gemini-2.5-flash` returns 404 for new API keys.) |
 | `GEMINI_TIMEOUT_SECONDS` | `30` | Per-request timeout. |
+| `GEMINI_SESSION_LIMIT` | `30` | Max Gemini chat requests per visitor session; further messages get a polite "limit reached" reply without calling Gemini. |
+| `GEMINI_DAILY_LIMIT` | `100` | Max Gemini requests per UTC day across all users (chat + admin drafts), counted atomically in SQLite. Drafts fall back to templates when reached. |
 | `SMTP_SERVER` / `SMTP_PORT` | `smtp.gmail.com` / `587` | STARTTLS. |
 | `SMTP_EMAIL` / `SMTP_PASSWORD` | — | Gmail: enable 2-Step Verification, then create an [App Password](https://myaccount.google.com/apppasswords). |
 | `OWNER_NOTIFY_EMAIL` | `SMTP_EMAIL` | Receives new-lead alerts. |
@@ -135,6 +141,16 @@ Settings come from environment variables / `.env` first, then Streamlit secrets.
 
 Never commit `.env` (it is git-ignored). Placeholder values from `.env.example` are treated as
 "not configured".
+
+**Precedence and stale variables (local development).** A variable already set in your shell
+wins over the same key in `.env`; settings are read once when the app starts, so restart
+Streamlit after editing `.env`. Some editors inject `.env` into new terminals (VS Code:
+`python.terminal.useEnvFile`), which can leave an *old* value in the environment — the app then
+logs a warning naming the affected setting (never its value). To fix it, either open a fresh
+terminal / remove the variable (PowerShell: `Remove-Item Env:GEMINI_API_KEY`; bash:
+`unset GEMINI_API_KEY`) and restart, or add `DOTENV_OVERRIDE=true` to your local `.env` to make
+the file authoritative. `DOTENV_OVERRIDE` only affects local `.env` loading; Streamlit Cloud
+has no `.env` and uses Secrets.
 
 ## 9. Database behaviour
 
@@ -157,6 +173,15 @@ and name/email/company/phone must literally appear in the customer's own message
 they are discarded. New values are merged with earlier ones; omitted values never erase
 known ones.
 
+Before every Gemini request, `app/gemini_support.py` checks the per-session limit
+(`GEMINI_SESSION_LIMIT`) and atomically reserves one request in the daily counter
+(`GEMINI_DAILY_LIMIT`, stored in SQLite); a refused request never reaches Gemini and the
+customer sees a generic "usage limit reached" message. Each reply then passes through
+`app/grounding.py`: a sentence stating a price (or discount) that is not in the knowledge base
+is replaced by a neutral "please confirm pricing with the NexiaFlow team" sentence, while valid
+KB prices and the rest of the reply are kept. Gemini failures are logged with a safe
+description (category and HTTP status only, never messages or keys).
+
 **Lead scoring.** A transparent 100-point rubric — see the table in
 [architecture.md](architecture.md#4-lead-scoring-v2). Example: a chatbot request with a
 ₹50k–₹1L budget, an immediate timeline, a 23-word brief and a company name scores
@@ -165,18 +190,26 @@ probability of conversion. Customers never see it.
 
 **Chat-to-Quote.** "Get a Quote / Consultation" in the chat copies the extracted details into
 the quote form, filling only empty fields. Unknown details stay "Not specified". Nothing is
-submitted until the customer presses **Submit Request**; the form clears after success.
+submitted until the customer presses **Submit Request**; the form clears after success. A
+notice tells the customer that a copy of the chat is saved with the request.
 
-**Human handoff.** "Talk to a Human Specialist" (or an assistant escalation) opens a short
-form pre-filled with known details. The request stores the reason, conversation summary,
-transcript and — if the customer already submitted a quote in this session — the linked lead.
+**Human handoff.** "Talk to a Human Specialist" (or an assistant escalation) opens the
+specialist request form in a modal dialog (`st.dialog`; an inline form is used if dialogs are
+unavailable), pre-filled with known details. No handoff record exists until the customer enters
+a valid name and email and presses **Request a Specialist**; the assistant's reply always says
+so and never claims the request was already sent. The stored request includes the reason,
+conversation summary, transcript and — if the customer already submitted a quote in this
+session — the linked lead.
 
 **Proposals and follow-ups.** In the admin lead inspector: *Generate proposal draft* and
 *Generate follow-up draft* (scenarios: initial inquiry, after quote, after proposal, request
 missing info). With a Gemini key the drafts are AI-written; any price not found in the
 knowledge base causes the AI draft to be replaced by a grounded template. Without a key,
-templates built from the service catalog are used. Follow-ups: **edit → save → approve →
-send**. Edits reset approval; a draft can be sent only once.
+templates built from the service catalog are used (also when the daily Gemini limit is
+reached). Follow-ups: **edit → save → approve → send**. Edits reset approval; a draft can be
+sent only once. If the app stops mid-send, the follow-up stays in *Sending*; after 5 minutes
+an admin can move it to *Needs Review* (it is never resent automatically) and record whether
+it was delivered, using the Message-ID shown.
 
 ## 11. Admin dashboard
 
@@ -197,14 +230,24 @@ Leads recorded before scoring v2 are shown exactly as recorded, without a point 
 .\.venv\Scripts\python -m pytest -q
 ```
 
-126 tests, fully offline (Gemini and SMTP are mocked; each test uses a temporary database;
-credentials are blanked by an autouse fixture). Coverage includes configuration and admin
-password policy, schema conversion with the installed SDK, role-tagged history and injection
-attempts, extraction/merging, scoring boundaries and every option combination, KB/catalog
-consistency, migrations on a legacy database, atomic writes, duplicate submissions, the
-follow-up approval state machine, email failures without credential leaks, and Streamlit UI
-flows (chat, Chat-to-Quote, handoff, quote form, admin login/lockout, inspectors, safe
+277 tests, fully offline (Gemini and SMTP are mocked; each test uses a temporary database;
+credentials are blanked, real SMTP connections are blocked, and the run fails if the live
+database file changes). Coverage includes configuration and `.env` precedence, admin password
+policy, schema conversion with the installed SDK, role-tagged history and injection attempts,
+extraction/merging, scoring boundaries and every option combination, KB/catalog consistency,
+migrations on a legacy database, atomic writes, duplicate submissions, seeding and one-time
+database initialisation (including concurrency), Gemini session/daily usage limits
+(including concurrent reservations), price grounding and unsupported-price replacement, safe
+API error logging, the follow-up approval state machine and stale-send recovery, email
+failures without credential leaks, slim admin queries and SQL KPIs, and Streamlit UI flows
+(chat, Chat-to-Quote, handoff dialog, quote form, admin login/lockout, inspectors, safe
 rendering, proposal → approval → send).
+
+**Automated tests vs. external verification.** The tests use mocks and Streamlit `AppTest`.
+Externally, a real Gemini request (structured response) has succeeded, and AI-generated drafts
+have been produced in local use. Not yet verified externally: real SMTP delivery (SMTP is not
+configured), the handoff dialog in a real browser, and price replacement and usage limits
+against real Gemini replies. The application has not been deployed yet.
 
 ## 13. Deployment (Streamlit Community Cloud)
 
@@ -225,13 +268,26 @@ rendering, proposal → approval → send).
 4. Deploy, then verify: chat answers a pricing question, a quote can be submitted, and the
    admin dashboard opens only with the configured password.
 
+**Production requirements and warnings**
+
+* Production **requires** `APP_ENV = "production"`, a strong `ADMIN_PASSWORD` (at least 10
+  characters, not a common/default password — otherwise the admin dashboard stays locked) and a
+  valid `GEMINI_API_KEY` (otherwise the assistant reports that AI is not configured).
+* ⚠️ **Never deploy with `APP_ENV = "development"`.** Development mode accepts weak passwords,
+  including the local demo password `admin123`, which would expose all customer data. Do not
+  copy your local `.env` values into Secrets unchanged.
+* **Changing Secrets requires an app reboot.** Settings are read once when the app process
+  starts, so after editing Secrets use **Manage app → Reboot app**, then re-check the app.
+
 ## 14. Known limitations
 
 * **SQLite on Streamlit Community Cloud is not durable** — data can be lost on redeploys or
   container restarts. Fine for a demo; production would move `database.py` to a managed
   database such as PostgreSQL.
-* Real Gemini and real SMTP delivery must be verified with real credentials (automated tests
-  use mocks by design).
+* External verification is incomplete (automated tests use mocks by design). One real Gemini
+  structured-response request has been verified; multi-turn behaviour, price grounding on real
+  Gemini replies and the usage limits against the real API still need verification with real
+  credentials. Real SMTP delivery is unverified because SMTP is not configured.
 * Chat history lives in the browser session; it is persisted only when the customer submits a
   quote or a handoff.
 * Admin login throttling is per browser session; there is a single shared admin password.

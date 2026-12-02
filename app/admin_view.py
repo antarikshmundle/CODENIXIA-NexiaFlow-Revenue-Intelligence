@@ -19,7 +19,12 @@ import time
 import streamlit as st
 
 from app import database as db
-from app.automation import is_smtp_configured, send_followup_email
+from app.automation import (
+    is_smtp_configured,
+    recover_stale_followup,
+    resolve_followup_review,
+    send_followup_email,
+)
 from app.config import Config, admin_password_problem
 from app.conversation import parse_context
 from app.revenue_ai import FOLLOWUP_SCENARIOS, RevenueAI
@@ -143,16 +148,15 @@ def _safe_log(event_type: str, description: str, status: str = "Success",
 # Leads
 # --------------------------------------------------------------------------------------------
 
-def _render_kpis(leads: list[dict], handoffs: list[dict]) -> None:
-    tiers = [lead["lead_score"] for lead in leads]
+def _render_kpis(kpis: dict[str, int]) -> None:
+    """KPI row from `db.get_dashboard_kpis()` (counted in SQL, no lead rows loaded)."""
     cols = st.columns(6)
-    cols[0].metric("Total Leads", len(leads))
-    cols[1].metric("🔥 Hot Leads", tiers.count("Hot"))
-    cols[2].metric("🌤️ Warm Leads", tiers.count("Warm"))
-    cols[3].metric("❄️ Cold Leads", tiers.count("Cold"))
-    cols[4].metric("Pending Handoffs", sum(h["status"] == "Pending" for h in handoffs))
-    cols[5].metric("Follow-ups to Approve",
-                   sum(lead.get("followup_status") == "Draft Ready" for lead in leads))
+    cols[0].metric("Total Leads", kpis["total_leads"])
+    cols[1].metric("🔥 Hot Leads", kpis["hot_leads"])
+    cols[2].metric("🌤️ Warm Leads", kpis["warm_leads"])
+    cols[3].metric("❄️ Cold Leads", kpis["cold_leads"])
+    cols[4].metric("Pending Handoffs", kpis["pending_handoffs"])
+    cols[5].metric("Follow-ups to Approve", kpis["followups_to_approve"])
 
 
 def _render_qualification(lead: dict) -> None:
@@ -235,10 +239,49 @@ def _render_proposal(lead: dict) -> None:
         _flash("Proposal draft saved.")
 
 
+def _render_send_recovery(lead: dict) -> None:
+    """Recovery controls for a send whose outcome is unknown. Nothing here ever resends."""
+    lead_id = lead["id"]
+    status = lead.get("followup_status")
+    attempt = (f"Send started: {lead.get('followup_sending_at') or 'unknown'}\n"
+               f"Message-ID:   {lead.get('followup_message_id') or 'unknown'}")
+    if status == "Sending":
+        if not db.is_followup_send_stale(lead):
+            st.info("This follow-up is being sent right now. Refresh in a moment.")
+            return
+        st.warning("⚠️ This send did not finish — the app stopped while sending. The email may or "
+                   "may not have been delivered, so it will NOT be resent automatically.")
+        st.text(attempt)
+        confirm = st.checkbox("I understand the email may already have been delivered. Move it to "
+                              "manual review (this does not resend anything).",
+                              key=f"confirm_recover_{lead_id}")
+        if st.button("🛠️ Mark for manual review", key=f"recover_followup_{lead_id}",
+                     disabled=not confirm):
+            ok, message = recover_stale_followup(lead_id)
+            _flash(("✅ " if ok else "⚠️ ") + message)
+    elif status == "Needs Review":
+        st.warning("🔎 Delivery outcome unknown. Search the sender's Sent folder (or the mail "
+                   "provider's logs) for the Message-ID below, then record what you found. "
+                   "Editing, approving and sending are disabled until this is resolved.")
+        st.text(attempt)
+        confirm = st.checkbox("I have checked the sender's mailbox for this Message-ID.",
+                              key=f"confirm_review_{lead_id}")
+        c1, c2 = st.columns(2)
+        if c1.button("📬 It was delivered", key=f"review_delivered_{lead_id}", disabled=not confirm):
+            ok, message = resolve_followup_review(lead_id, delivered=True)
+            _flash(("✅ " if ok else "⚠️ ") + message)
+        if c2.button("📭 It was NOT delivered", key=f"review_not_delivered_{lead_id}",
+                     disabled=not confirm):
+            ok, message = resolve_followup_review(lead_id, delivered=False)
+            _flash(("✅ " if ok else "⚠️ ") + message)
+
+
 def _render_followup(lead: dict) -> None:
     lead_id = lead["id"]
     status = lead.get("followup_status") or "Not Generated"
+    locked = status in db.FOLLOWUP_LOCKED_STATUSES
     st.markdown(f"**Follow-up status:** `{status}`")
+    _render_send_recovery(lead)
     if not is_smtp_configured():
         st.info("Email delivery is not configured (SMTP settings missing). Drafts and approvals "
                 "work, but nothing can be sent until SMTP is configured.")
@@ -246,7 +289,7 @@ def _render_followup(lead: dict) -> None:
     scenario = cols[0].selectbox("Scenario", list(FOLLOWUP_SCENARIOS),
                                  format_func=FOLLOWUP_SCENARIOS.get, key=f"scenario_{lead_id}")
     if cols[1].button("✨ Generate follow-up draft", key=f"gen_followup_{lead_id}",
-                      disabled=status == "Sending"):
+                      disabled=locked):
         with st.spinner("Drafting follow-up..."):
             draft = RevenueAI().generate_followup(lead, scenario)
         db.save_followup_draft(lead_id, draft.text)
@@ -263,7 +306,7 @@ def _render_followup(lead: dict) -> None:
                             stored, 300)
     dirty = edited != stored
     c1, c2, c3 = st.columns(3)
-    if c1.button("💾 Save edits", key=f"save_followup_{lead_id}", disabled=not dirty):
+    if c1.button("💾 Save edits", key=f"save_followup_{lead_id}", disabled=not dirty or locked):
         db.save_followup_draft(lead_id, edited)
         _safe_log("Follow-up Edited", "Follow-up draft edited (approval reset).", lead_id=lead_id)
         _flash("Follow-up saved. Edits require approval again.")
@@ -282,13 +325,18 @@ def _render_followup(lead: dict) -> None:
 
 
 def _render_lead_inspector(leads: list[dict]) -> None:
+    """Lead selector built from lightweight list rows; the FULL record (transcript, drafts,
+    requirements) is loaded with `db.get_lead()` only for the lead being inspected."""
     st.markdown("#### 🔍 Lead inspector")
     by_id = {lead["id"]: lead for lead in leads}
     lead_id = st.selectbox(
         "Select a lead", list(by_id), key="inspect_lead_id",
         format_func=lambda i: f"{by_id[i].get('reference_code') or '#' + str(i)} — "
                               f"{by_id[i]['name'][:40]} ({by_id[i]['lead_score']})")
-    lead = db.get_lead(lead_id) or by_id[lead_id]
+    lead = db.get_lead(lead_id)
+    if lead is None:  # removed since the list was loaded; list rows are not full records
+        st.warning("This lead is no longer available. Refresh the dashboard.")
+        return
     tabs = st.tabs(["Qualification", "Details & conversation", "Proposal", "Follow-up", "Activity"])
     with tabs[0]:
         _render_qualification(lead)
@@ -373,14 +421,15 @@ def render_admin_view() -> None:
         st.success(flash)  # admin-generated status text only
 
     try:
-        leads = db.get_all_leads()
+        kpis = db.get_dashboard_kpis()     # counted in SQL
+        leads = db.get_lead_list()         # table columns only — no transcripts or drafts
         handoffs = db.get_all_handoff_requests()
         activities = db.get_recent_activities(limit=50)
     except sqlite3.Error as exc:
         st.error(f"Could not load dashboard data ({type(exc).__name__}).")
         return
 
-    _render_kpis(leads, handoffs)
+    _render_kpis(kpis)
     tab_leads, tab_handoffs, tab_activity = st.tabs(["📋 Leads", "🙋 Handoffs", "📜 Activity"])
     with tab_leads:
         if leads:

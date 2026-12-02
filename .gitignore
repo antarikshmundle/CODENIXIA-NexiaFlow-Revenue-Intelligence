@@ -16,6 +16,10 @@ venv/
 data/*.db
 data/*.sqlite
 data/backups/
+# SQLite side files (rollback journal and WAL), which can contain customer data
+data/*.db-journal
+data/*.db-wal
+data/*.db-shm
 
 # OS files
 .DS_Store

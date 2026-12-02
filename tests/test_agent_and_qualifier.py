@@ -106,6 +106,23 @@ def test_build_contents_merges_consecutive_roles_and_limits_history() -> None:
     assert "m17" not in contents[0].parts[0].text and "m29" in contents[0].parts[0].text
 
 
+def test_default_model_is_the_supported_replacement(monkeypatch) -> None:
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    monkeypatch.setattr(streamlit, "secrets", {})
+    assert config.DEFAULT_GEMINI_MODEL == "gemini-3.5-flash-lite"
+    assert config._get_setting("GEMINI_MODEL", config.DEFAULT_GEMINI_MODEL) == "gemini-3.5-flash-lite"
+    monkeypatch.setenv("GEMINI_MODEL", "some-other-model")
+    assert config._get_setting("GEMINI_MODEL", config.DEFAULT_GEMINI_MODEL) == "some-other-model"
+
+
+def test_configured_model_is_passed_to_gemini(monkeypatch, fake_client, genai_response, gemini_turn) -> None:
+    monkeypatch.setattr(Config, "GEMINI_MODEL", "configured-test-model")
+    a = _assistant(fake_client, genai_response(gemini_turn("Hi!")))
+    a.generate_response("Hello")
+    assert a.model == "configured-test-model"
+    assert a._client.calls[0]["model"] == "configured-test-model"
+
+
 def test_timeout_is_configured_on_the_client(monkeypatch) -> None:
     monkeypatch.setattr(Config, "GEMINI_TIMEOUT_SECONDS", 7)
     assistant = BusinessAssistant(api_key="fake-key-for-construction")
@@ -151,7 +168,7 @@ def test_grounded_answer_and_request_configuration(fake_client, genai_response, 
     assert "₹25,000" in r.reply and r.needs_human_handoff is False
     call = a._client.calls[0]
     cfg = call["config"]
-    assert call["model"] == "gemini-2.5-flash" and cfg.response_schema is GeminiTurn
+    assert call["model"] == Config.GEMINI_MODEL and cfg.response_schema is GeminiTurn
     assert cfg.response_mime_type == "application/json" and cfg.temperature == 0.2
     assert "=== KNOWLEDGE BASE START ===" in cfg.system_instruction
     assert '"company": "Acme"' in cfg.system_instruction           # known details as JSON data

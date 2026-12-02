@@ -30,7 +30,7 @@ from pydantic import ValidationError  # noqa: E402
 
 from app import admin_view  # noqa: E402
 from app import database as db  # noqa: E402
-from app.agent import AssistantResponse, BusinessAssistant  # noqa: E402
+from app.agent import AssistantResponse, BusinessAssistant, finalize_handoff_reply  # noqa: E402
 from app.automation import (  # noqa: E402
     EMAIL_NOT_RESENT,
     EMAIL_SENT,
@@ -95,6 +95,21 @@ LAST_LEAD_KEY = "last_lead_result"
 LAST_LEAD_ID_KEY = "last_lead_id"
 SUBMISSIONS_KEY = "quote_submissions"
 MAX_SUBMISSIONS_PER_SESSION = 5
+GEMINI_REQUESTS_KEY = "gemini_requests_this_session"
+QUOTE_FROM_CHAT_NOTICE = (
+    "We've pre-filled what you told our assistant. Please review and complete the details — "
+    "nothing is sent until you press **Submit Request**.\n\n"
+    "🔒 **About your conversation:** when you submit, a copy of your chat with our assistant "
+    "(the messages and a short summary) is saved with your request, so our specialist has the "
+    "full context. It is only used to respond to your enquiry."
+)
+ESCALATION_ACTIVITY_STATUS = "Awaiting details"  # escalation seen, form not yet submitted
+HANDOFF_FORM_INSTRUCTION = (
+    "**One more step:** enter your name and work email, then press "
+    "**Request a Specialist**. Your request is **not sent** until you do. A NexiaFlow "
+    "specialist replies within 24 hours on business days (Mon–Fri, 9:00 AM – 6:00 PM IST), "
+    "and your conversation so far will be shared with them."
+)
 
 QUOTE_FIELDS: dict[str, str] = {  # widget key -> default value
     "q_name": "", "q_email": "", "q_company": "", "q_phone": "",
@@ -122,8 +137,8 @@ SAMPLE_PROMPTS: tuple[str, ...] = (
 def initialise_app() -> bool:
     """Create/migrate tables and seed demo data into an EMPTY database only."""
     try:
-        db.init_db()
-        db.seed_demo_data_if_empty()
+        db.ensure_db_initialized()   # schema/migrations: once per process per database file
+        db.seed_demo_data_if_empty()  # cheap read-only check unless the database is empty
         return True
     except sqlite3.Error as exc:
         st.error(f"Startup failed while initialising the database ({type(exc).__name__}).")
@@ -206,15 +221,22 @@ def _handle_user_message(user_message: str) -> None:
         with st.spinner("Checking NexiaFlow knowledge base..."):
             try:
                 response = get_assistant().generate_response(
-                    user_message, history, known, st.session_state[ASKED_KEY])
+                    user_message, history, known, st.session_state[ASKED_KEY],
+                    session_request_count=st.session_state.get(GEMINI_REQUESTS_KEY, 0))
             except (FileNotFoundError, OSError):
                 response = AssistantResponse(
                     reply="Sorry, the assistant could not load the company knowledge base. "
                           "A human specialist can help you instead.",
                     needs_human_handoff=True, escalation_reason="Knowledge base unavailable",
                     ai_available=False)
-        st.markdown(response.reply)
-    messages.append({"role": "assistant", "content": response.reply})
+        if response.gemini_called:
+            st.session_state[GEMINI_REQUESTS_KEY] = st.session_state.get(GEMINI_REQUESTS_KEY, 0) + 1
+        # Enforced in code, not just the prompt: a handoff reply never claims the request was
+        # already sent, and always tells the customer to submit the specialist request form.
+        reply = finalize_handoff_reply(response.reply) if response.needs_human_handoff \
+            else response.reply
+        st.markdown(reply)
+    messages.append({"role": "assistant", "content": reply})
 
     merged = merge_details(known, response.details)
     st.session_state[DETAILS_KEY] = merged.model_dump()
@@ -222,7 +244,7 @@ def _handle_user_message(user_message: str) -> None:
         st.session_state[SUMMARY_KEY] = response.conversation_summary
     # If the assistant asked a question, remember the top missing detail as "asked".
     still_missing = missing_fields(merged)
-    if response.ai_available and "?" in response.reply and still_missing:
+    if response.ai_available and "?" in reply and still_missing:
         asked = st.session_state[ASKED_KEY]
         if still_missing[0] not in asked:
             asked.append(still_missing[0])
@@ -230,10 +252,14 @@ def _handle_user_message(user_message: str) -> None:
     _safe_log("Chat Query",
               f"Q: {_truncate(user_message)} | intent={response.intent} | "
               f"handoff={'yes' if response.needs_human_handoff else 'no'}",
-              status="Success" if response.ai_available else "Skipped")
+              status="Success" if response.ai_available and not response.limit_reason else "Skipped")
+    if response.limit_reason:  # internal log only; customers see a generic message
+        _safe_log("AI Usage Limit", f"Chat request refused ({response.limit_reason}).", "Skipped")
     if response.needs_human_handoff:
         _open_handoff(response.escalation_reason or "Escalated by assistant", user_message)
-        _safe_log("Escalation Triggered", f"Reason: {response.escalation_reason}", "Pending")
+        # Not a handoff yet: a handoff record exists only after the form is submitted.
+        _safe_log("Escalation Triggered", f"Reason: {response.escalation_reason}",
+                  ESCALATION_ACTIVITY_STATUS)
 
 
 def _start_quote_from_chat() -> None:
@@ -279,9 +305,7 @@ def _prepare_form_state(fields: dict[str, str], prefill_key: str, reset_key: str
 def _render_handoff_form() -> None:
     """Inline human handoff form; stores the request with conversation context."""
     _prepare_form_state(HANDOFF_FIELDS, HANDOFF_PREFILL_KEY, HANDOFF_RESET_KEY)
-    st.warning("🙋 **Talk to a human specialist.** Share your details and a NexiaFlow specialist "
-               "will reply within 24 hours on business days (Mon–Fri, 9:00 AM – 6:00 PM IST). "
-               "Your conversation so far will be shared with them.")
+    st.info(HANDOFF_FORM_INSTRUCTION)
     with st.form("human_handoff_form"):
         st.text_input("Your Name *", key="h_name", max_chars=MAX_NAME)
         st.text_input("Work Email *", key="h_email", max_chars=MAX_EMAIL)
@@ -320,6 +344,30 @@ def _render_handoff_form() -> None:
         f"✅ Your request has been sent to a NexiaFlow specialist (reference {reference}). "
         "We'll reply by email within 24 hours on business days.")
     st.rerun()
+
+
+def _dismiss_handoff() -> None:
+    """Closing the dialog (× / Esc / click outside) closes the handoff; nothing is stored."""
+    st.session_state[SHOW_HANDOFF_KEY] = False
+
+
+def _make_handoff_renderer(streamlit_module=st):
+    """Wrap the handoff form in a modal dialog when supported; otherwise render it inline.
+
+    Streamlit 1.67 provides `st.dialog(..., on_dismiss=...)`. The inline fallback keeps the
+    exact same form and workflow for environments without dialog support.
+    """
+    dialog = getattr(streamlit_module, "dialog", None)
+    if not callable(dialog):
+        return _render_handoff_form
+    try:
+        return dialog("🙋 Talk to a human specialist", width="medium",
+                      on_dismiss=_dismiss_handoff)(_render_handoff_form)
+    except TypeError:  # older dialog API without these keyword arguments
+        return dialog("🙋 Talk to a human specialist")(_render_handoff_form)
+
+
+render_handoff = _make_handoff_renderer()
 
 
 # --------------------------------------------------------------------------------------------
@@ -374,7 +422,7 @@ def render_assistant_view() -> None:
         _handle_user_message(user_message[:MAX_CHAT_MESSAGE])
 
     if st.session_state[SHOW_HANDOFF_KEY]:
-        _render_handoff_form()
+        render_handoff()  # modal dialog; opens automatically when a handoff is triggered
 
     with st.expander("📚 View Company Knowledge Base"):
         try:
@@ -436,8 +484,7 @@ def render_quote_view() -> None:
     from_chat = bool(st.session_state.get(QUOTE_FROM_CHAT_KEY))
     _prepare_form_state(QUOTE_FIELDS, QUOTE_PREFILL_KEY, QUOTE_RESET_KEY, QUOTE_SAVED_KEY)
     if from_chat:
-        st.info("We've pre-filled what you told our assistant. Please review and complete the "
-                "details — nothing is sent until you press **Submit Request**.")
+        st.info(QUOTE_FROM_CHAT_NOTICE)
 
     with st.form("lead_capture_form"):
         left, right = st.columns(2)

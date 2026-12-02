@@ -14,22 +14,61 @@ stays locked unless a strong `ADMIN_PASSWORD` is explicitly configured (fail clo
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
+
+logger = logging.getLogger(__name__)
 
 # Project root = parent of the `app/` package, so paths work from any working directory.
 _BASE_DIR: Path = Path(__file__).resolve().parent.parent
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def load_local_env(env_file: Path) -> list[str]:
+    """Load a local `.env` file into the environment (development convenience).
+
+    Precedence (unchanged default): values ALREADY in the process environment win over `.env`,
+    so explicitly exported shell values and platform settings are respected. Production
+    (Streamlit Cloud) has no `.env` file at all, so this only ever affects local runs.
+
+    Stale inherited values: tools such as VS Code (`python.terminal.useEnvFile`) can inject an
+    OLD copy of `.env` into a terminal; those stale values would then shadow the edited file.
+    To make `.env` authoritative locally, set `DOTENV_OVERRIDE=true` INSIDE the `.env` file —
+    an explicit, local-only opt-in. Whenever a shell value overrides a different `.env` value,
+    a warning names the setting (never its value).
+
+    Returns:
+        Names of settings whose `.env` value was shadowed by a different environment value.
+    """
+    if not env_file.is_file():
+        return []
+    file_values = {k: v for k, v in dotenv_values(env_file).items() if v is not None}
+    override = str(file_values.get("DOTENV_OVERRIDE", "")).strip().lower() in _TRUE_VALUES
+    differing = sorted(k for k, v in file_values.items()
+                       if k in os.environ and os.environ[k] != v and k != "DOTENV_OVERRIDE")
+    load_dotenv(env_file, override=override)
+    if differing and not override:
+        logger.warning(
+            "Environment variables override different values in %s for: %s. If these are "
+            "stale (e.g. injected by an editor terminal), open a new terminal, unset them, "
+            "or add DOTENV_OVERRIDE=true to the .env file.", env_file.name, ", ".join(differing))
+        return differing
+    return []
+
 
 # Load `.env` from the project root (silently skipped if the file does not exist).
-load_dotenv(_BASE_DIR / ".env")
+load_local_env(_BASE_DIR / ".env")
 
 PLACEHOLDER_VALUES: frozenset[str] = frozenset({
     "your_gemini_api_key_here", "your_email@gmail.com", "your_app_password_here",
     "change-me-to-a-strong-password",
 })
 DEV_DEFAULT_ADMIN_PASSWORD = "admin123"
+# gemini-2.5-flash returns 404 for new API keys; Google recommends this replacement.
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 WEAK_ADMIN_PASSWORDS: frozenset[str] = frozenset({
     "admin", "admin123", "password", "password123", "123456", "12345678", "changeme",
     "change-me-to-a-strong-password", "nexiaflow", "letmein", "qwerty",
@@ -86,8 +125,11 @@ class Config:
 
     # --- LLM ---
     GEMINI_API_KEY: str = _get_setting("GEMINI_API_KEY")
-    GEMINI_MODEL: str = "gemini-2.5-flash"
+    GEMINI_MODEL: str = _get_setting("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
     GEMINI_TIMEOUT_SECONDS: int = _get_int("GEMINI_TIMEOUT_SECONDS", 30)
+    # Usage protection (see app/gemini_support.py): per customer session, and global per UTC day.
+    GEMINI_SESSION_LIMIT: int = _get_int("GEMINI_SESSION_LIMIT", 30)
+    GEMINI_DAILY_LIMIT: int = _get_int("GEMINI_DAILY_LIMIT", 100)
     CHAT_TEMPERATURE: float = 0.2
     DRAFT_TEMPERATURE: float = 0.3
 

@@ -36,9 +36,11 @@ def scripted_assistant(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
     """Replace the model with SCRIPT; records what the UI passed in on each turn."""
     calls: list[dict] = []
 
-    def fake(self, user_message, chat_history=None, known_details=None, asked_fields=None):
+    def fake(self, user_message, chat_history=None, known_details=None, asked_fields=None,
+             session_request_count=0):
         calls.append({"message": user_message, "known": known_details,
-                      "history_len": len(chat_history or []), "asked": list(asked_fields or [])})
+                      "history_len": len(chat_history or []), "asked": list(asked_fields or []),
+                      "session_requests": session_request_count})
         return SCRIPT[min(len(calls), len(SCRIPT)) - 1]
 
     monkeypatch.setattr(BusinessAssistant, "generate_response", fake)

@@ -8,8 +8,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
-from collections.abc import Callable
+import smtplib
+import tempfile
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -23,10 +26,33 @@ from app.config import Config
 TEST_ADMIN_PASSWORD = "Test-Admin-Pw-2026"
 MAIN_SCRIPT = str(Path(__file__).resolve().parent.parent / "app" / "main.py")
 
+# Safety net: point the app at a throwaway database for the WHOLE session, at import time.
+# Even if a test reverts its monkeypatches (e.g. monkeypatch.undo()), the restored value is
+# this guard file — never the real `data/business_copilot.db`.
+LIVE_DB_PATH: Path = Config.DB_PATH
+Config.DB_PATH = Path(tempfile.mkdtemp(prefix="nexiaflow-test-guard-")) / "guard.db"
+
+
+def _file_digest(path: Path) -> str | None:
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+
+
+@pytest.fixture(scope="session", autouse=True)
+def live_database_is_never_modified() -> Iterator[None]:
+    """Fail the run if any test changed the real database file."""
+    before = _file_digest(LIVE_DB_PATH)
+    yield
+    assert _file_digest(LIVE_DB_PATH) == before, f"Tests modified the live database {LIVE_DB_PATH}"
+
 
 @pytest.fixture(autouse=True)
-def offline_config(monkeypatch: pytest.MonkeyPatch) -> None:
+def offline_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Disable external services and pin settings for every test."""
+    # Every test gets its own empty database (usage counters etc. never leak between tests);
+    # `isolated_db` may still override this with an initialised one.
+    monkeypatch.setattr(Config, "DB_PATH", tmp_path / "default-test.db")
+    monkeypatch.setattr(Config, "GEMINI_SESSION_LIMIT", 30)
+    monkeypatch.setattr(Config, "GEMINI_DAILY_LIMIT", 100)
     monkeypatch.setattr(Config, "APP_ENV", "production")
     monkeypatch.setattr(Config, "GEMINI_API_KEY", "")
     monkeypatch.setattr(Config, "ADMIN_PASSWORD", TEST_ADMIN_PASSWORD)
@@ -35,7 +61,16 @@ def offline_config(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(Config, "SMTP_EMAIL", "")
     monkeypatch.setattr(Config, "SMTP_PASSWORD", "")
     monkeypatch.setattr(Config, "OWNER_NOTIFY_EMAIL", "")
+    # No real network: unless a test mocks SMTP explicitly, any connection attempt fails fast.
+    monkeypatch.setattr(smtplib, "SMTP", _NoNetworkSMTP)
     st.cache_resource.clear()  # drop any assistant cached by a previous AppTest run
+
+
+class _NoNetworkSMTP:
+    """Replacement for smtplib.SMTP in tests: refuses to open a real connection."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        raise ConnectionRefusedError("Real SMTP connections are disabled in tests")
 
 
 @pytest.fixture

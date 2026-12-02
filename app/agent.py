@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Literal
 
 from google import genai
@@ -23,6 +24,8 @@ from pydantic import BaseModel, Field, ValidationError
 
 from app.catalog import BUDGET_OPTIONS, SERVICE_OPTIONS, TIMELINE_OPTIONS
 from app.config import Config, is_real_value, load_knowledge_base
+from app.gemini_support import LIMIT_REACHED_REPLY, describe_api_error, reserve_gemini_request
+from app.grounding import qualify_unsupported_prices
 from app.conversation import (
     FIELD_LABELS,
     ExtractedDetails,
@@ -50,9 +53,50 @@ NOT_CONFIGURED_REPLY = (
 )
 UNAVAILABLE_REPLY = (
     "Sorry, I'm having trouble reaching our AI service right now. A NexiaFlow human "
-    "specialist can help you instead — use the form below and we'll reply within 24 hours "
-    "on business days."
+    "specialist can help you instead — use the specialist request form and we'll reply within "
+    "24 hours on business days."
 )
+
+
+HANDOFF_NEXT_STEP = (
+    "**Next step:** to reach a NexiaFlow specialist, enter your name and work email in the "
+    "specialist request form and press **Request a Specialist**. Your request is not sent "
+    "until you do."
+)
+HANDOFF_DEFAULT_LEAD_IN = "I can arrange for a NexiaFlow human specialist to help you."
+
+# Sentences that would claim a handoff already happened (or will happen automatically) —
+# untrue until the customer submits the form, so they are removed from handoff replies.
+_PREMATURE_HANDOFF_CLAIMS = re.compile(
+    r"\b(?:have|has|'ve|had)\s+(?:already\s+)?(?:been\s+)?(?:connected|contacted|notified|alerted|"
+    r"forwarded|escalated|submitted|sent|passed|transferred|informed|logged|created)\b"
+    r"|\b(?:you\s+are|you're)\s+(?:now\s+)?(?:being\s+)?(?:connected|transferred|in\s+touch)\b"
+    r"|\b(?:i|we)(?:'ll|'m|\s+will|\s+am|\s+are)?\s+(?:now\s+)?(?:going\s+to\s+)?"
+    r"(?:connect(?:ing)?|transfer(?:ring)?|forward(?:ing)?|notify(?:ing)?|escalat(?:e|ing)|"
+    r"pass(?:ing)?|put(?:ting)?\s+you\s+through)\b"
+    r"|\blet\s+me\s+(?:connect|transfer|forward|notify|escalate)\b"
+    r"|\b(?:a|our|the)\s+(?:\w+\s+)?(?:specialist|team(?:\s+member)?|representative|agent|"
+    r"expert|colleague)s?\s+(?:will|is\s+going\s+to|shall)\s+(?:be\s+in\s+touch|contact|"
+    r"reach\s+out|call|email|get\s+(?:in\s+touch|back))",
+    re.IGNORECASE,
+)
+
+
+def finalize_handoff_reply(reply: str) -> str:
+    """Make a handoff reply truthful: no handoff has happened until the form is submitted.
+
+    Removes sentences claiming the customer is already connected, the request was sent, or a
+    specialist will contact them automatically; keeps the rest of the model's (useful,
+    contextual) answer; and always ends with the fixed next-step instruction. Idempotent.
+    """
+    text = (reply or "").replace(HANDOFF_NEXT_STEP, "").strip()
+    kept: list[str] = []
+    for paragraph in text.split("\n"):
+        sentences = re.split(r"(?<=[.!?])\s+", paragraph)
+        kept.append(" ".join(s for s in sentences if not _PREMATURE_HANDOFF_CLAIMS.search(s)).strip())
+    body = "\n".join(kept).strip()
+    body = re.sub(r"\n{3,}", "\n\n", body)
+    return f"{body or HANDOFF_DEFAULT_LEAD_IN}\n\n{HANDOFF_NEXT_STEP}"
 
 
 class GeminiTurn(BaseModel):
@@ -76,6 +120,8 @@ class AssistantResponse(BaseModel):
     conversation_summary: str = ""
     details: LeadDetails = Field(default_factory=LeadDetails)
     ai_available: bool = True
+    gemini_called: bool = False   # a Gemini request was sent (counts toward the session limit)
+    limit_reason: str = ""        # internal: why a usage limit refused the request
 
 
 def build_contents(chat_history: list[dict[str, str]], user_message: str) -> list[types.Content]:
@@ -145,6 +191,8 @@ what they need.
 Set needs_human_handoff=true (with a short escalation_reason) ONLY when the customer asks for a
 human/sales person, or asks for custom Enterprise pricing/SLAs, legal/contract/compliance
 review, on-premise/self-hosted/air-gapped deployment, or a service not in the KNOWLEDGE BASE.
+When you hand off, do NOT say the customer is already connected, that their request was sent,
+or that someone will contact them — they must first submit a short specialist request form.
 Greetings, small talk and normal questions you can answer are NOT handoffs.
 
 ## Rule 3 — Lead details (extracted)
@@ -184,6 +232,7 @@ other. conversation_summary is a 1–2 sentence running summary of the customer'
         chat_history: list[dict[str, str]] | None = None,
         known_details: LeadDetails | None = None,
         asked_fields: list[str] | None = None,
+        session_request_count: int = 0,
     ) -> AssistantResponse:
         """Answer one customer turn. Never raises.
 
@@ -192,6 +241,7 @@ other. conversation_summary is a 1–2 sentence running summary of the customer'
             chat_history: Previous messages, oldest first, excluding `user_message`.
             known_details: Details already extracted in this session.
             asked_fields: Detail names the assistant has already asked about.
+            session_request_count: Gemini requests already made in this session (usage limit).
         """
         if not user_message or not user_message.strip():
             return AssistantResponse(
@@ -199,6 +249,12 @@ other. conversation_summary is a 1–2 sentence running summary of the customer'
         if self._client is None:
             return AssistantResponse(reply=NOT_CONFIGURED_REPLY,
                                      escalation_reason=REASON_API_KEY_MISSING, ai_available=False)
+
+        # Usage protection: checked after the free preflight checks above, before any request.
+        decision = reserve_gemini_request(session_request_count)
+        if not decision.allowed:
+            logger.warning("Gemini chat request refused: %s", decision.reason)
+            return AssistantResponse(reply=LIMIT_REACHED_REPLY, limit_reason=decision.reason)
 
         history = chat_history or []
         customer_text = "\n".join([m.get("content", "") for m in history if m.get("role") == "user"]
@@ -216,14 +272,16 @@ other. conversation_summary is a 1–2 sentence running summary of the customer'
             )
             turn = self._parse_response(response)
         except Exception as exc:  # network, timeout, quota, SDK or validation errors
-            logger.warning("Gemini chat request failed: %s", type(exc).__name__)
+            logger.warning("Gemini chat request failed: %s", describe_api_error(exc))
             return AssistantResponse(reply=UNAVAILABLE_REPLY, needs_human_handoff=True,
-                                     escalation_reason=REASON_LLM_UNAVAILABLE)
+                                     escalation_reason=REASON_LLM_UNAVAILABLE, gemini_called=True)
 
         intent = turn.intent if turn.intent in Intent.__args__ else "other"  # type: ignore[attr-defined]
         handoff = turn.needs_human_handoff or intent == "human_request"
         return AssistantResponse(
-            reply=turn.reply.strip(),
+            # Prices/discounts not in the knowledge base are qualified, never silently shown.
+            reply=qualify_unsupported_prices(turn.reply.strip(), self.knowledge_base),
+            gemini_called=True,
             needs_human_handoff=handoff,
             escalation_reason=(turn.escalation_reason.strip() or "Customer requested a human")
             if handoff else "",

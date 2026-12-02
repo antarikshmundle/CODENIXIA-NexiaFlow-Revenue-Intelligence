@@ -19,16 +19,23 @@ Reliability:
       (BEGIN IMMEDIATE), so a lead is never half-saved, and detects an identical submission
       from the same email within `DUPLICATE_WINDOW` instead of storing it twice.
     * Follow-up emails move through explicit statuses; `claim_followup_send()` atomically
-      moves 'Approved' -> 'Sending', so a double click can never send twice.
+      moves 'Approved' -> 'Sending' (recording a timestamp and Message-ID), so a double click
+      can never send twice.
+    * A 'Sending' state older than `FOLLOWUP_SEND_STALE_AFTER` means the app stopped mid-send.
+      The email may or may not have been delivered, so it is NEVER resent automatically:
+      `mark_stale_followup_for_review()` moves it to 'Needs Review', and an admin resolves it
+      with `resolve_followup_review()` after checking the sender's mailbox.
 """
 
 from __future__ import annotations
 
 import secrets
 import sqlite3
+import threading
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from app.config import Config
@@ -39,7 +46,13 @@ LEAD_STATUSES: tuple[str, ...] = ("New", "Contacted", "Qualified", "Closed")
 HANDOFF_STATUSES: tuple[str, ...] = ("Pending", "In Progress", "Resolved")
 FOLLOWUP_STATUSES: tuple[str, ...] = (
     "Not Generated", "Draft Ready", "Approved", "Sending", "Approved & Sent", "Send Failed",
+    "Needs Review",
 )
+# Statuses in which the draft must not be edited, regenerated or re-approved, because an
+# email may be in flight or may already have been delivered.
+FOLLOWUP_LOCKED_STATUSES: tuple[str, ...] = ("Sending", "Needs Review")
+# A send takes at most ~40 s (4 SMTP steps x 10 s timeout). Anything far older is a crash.
+FOLLOWUP_SEND_STALE_AFTER = timedelta(minutes=5)
 LEAD_SOURCES: tuple[str, ...] = ("form", "chat")
 DUPLICATE_WINDOW = timedelta(minutes=10)
 _REF_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O/1/I confusion
@@ -55,6 +68,8 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("leads", "scoring_version", "TEXT DEFAULT ''"),
     ("leads", "conversation_summary", "TEXT DEFAULT ''"),
     ("leads", "source", "TEXT DEFAULT 'form'"),
+    ("leads", "followup_sending_at", "TEXT DEFAULT ''"),
+    ("leads", "followup_message_id", "TEXT DEFAULT ''"),
     ("handoff_requests", "conversation_summary", "TEXT DEFAULT ''"),
     ("handoff_requests", "conversation_context", "TEXT DEFAULT ''"),
     ("handoff_requests", "reason", "TEXT DEFAULT ''"),
@@ -108,6 +123,13 @@ CREATE TABLE IF NOT EXISTS handoff_requests (
     question   TEXT NOT NULL,
     status     TEXT NOT NULL DEFAULT 'Pending',
     created_at TEXT NOT NULL
+);
+"""
+
+_USAGE_TABLE = """
+CREATE TABLE IF NOT EXISTS gemini_usage (
+    usage_date    TEXT PRIMARY KEY,              -- UTC calendar date, YYYY-MM-DD
+    request_count INTEGER NOT NULL DEFAULT 0 CHECK (request_count >= 0)
 );
 """
 
@@ -259,7 +281,48 @@ def init_db() -> None:
         conn.executescript(_SCHEMA)
         for table_name, column_name, column_def in _COLUMN_MIGRATIONS:
             _ensure_column(conn, table_name, column_name, column_def)
-        conn.executescript(_INDEXES)
+        conn.executescript(_USAGE_TABLE + _INDEXES)
+
+
+# Databases already initialised by this process: {resolved path: file identity after init}.
+_INITIALISED: dict[str, tuple[int, int]] = {}
+_INIT_LOCK = threading.Lock()
+
+
+def _file_identity(path: Path) -> tuple[int, int] | None:
+    """(device, inode / Windows file-id) of an initialised-looking database file.
+
+    Returns None for a missing or empty (0-byte, i.e. freshly created) file, so those are
+    always (re)initialised. Timestamps are deliberately not used: on Linux the ctime changes
+    on every write, which would defeat the once-per-process cache.
+    """
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    return None if st.st_size == 0 else (st.st_dev, st.st_ino)
+
+
+def ensure_db_initialized() -> bool:
+    """Run `init_db()` once per process for the current `Config.DB_PATH`.
+
+    Streamlit reruns the app on every click; schema creation and migration checks only need
+    to happen once per database file. The registry is keyed by the resolved path, so each
+    database (e.g. each test's temporary file) is initialised independently, and it remembers
+    the file's identity, so a database file that was deleted or replaced is initialised again.
+
+    Returns:
+        True if `init_db()` ran now, False if this database was already initialised.
+    """
+    path = Path(Config.DB_PATH)
+    key = str(path.resolve())
+    with _INIT_LOCK:
+        identity = _file_identity(path)
+        if identity is not None and _INITIALISED.get(key) == identity:
+            return False
+        init_db()
+        _INITIALISED[key] = _file_identity(path)
+        return True
 
 
 def _scored_demo_lead(lead: dict[str, Any]) -> dict[str, Any]:
@@ -278,12 +341,20 @@ def seed_demo_data_if_empty() -> bool:
     Existing data is never modified, so a database that already holds real records is left
     untouched.
 
+    Runs on every page load, so the common case is cheap: a plain read checks for leads and
+    returns WITHOUT taking the write lock. Only an empty table enters a BEGIN IMMEDIATE
+    transaction, where the count is checked again — so concurrent first starts can never seed
+    twice (the second one sees the first one's rows).
+
     Returns:
         True if demo data was inserted, False if leads already existed.
     """
+    with closing(_get_connection()) as conn:
+        if conn.execute("SELECT EXISTS (SELECT 1 FROM leads)").fetchone()[0]:
+            return False          # already seeded / real data: no write lock taken
     with _transaction(immediate=True) as conn:
         if conn.execute("SELECT COUNT(*) FROM leads").fetchone()[0] > 0:
-            return False
+            return False          # another process seeded it in the meantime
         demo = [
             {"name": "Priya Sharma", "email": "priya.sharma@urbancart.example.com",
              "company": "UrbanCart Retail Pvt. Ltd.", "phone": "+91 98765 43210",
@@ -419,6 +490,41 @@ def get_all_leads() -> list[dict]:
     return _fetch_all("SELECT * FROM leads ORDER BY id DESC")
 
 
+# Columns the admin lead table and lead selector need — deliberately excludes transcripts,
+# drafts, requirements and other large or JSON fields (loaded per lead via `get_lead`).
+LEAD_LIST_COLUMNS: tuple[str, ...] = (
+    "id", "reference_code", "created_at", "name", "company", "service_interest",
+    "budget_range", "timeline", "lead_score", "score_total", "status", "followup_status",
+    "source",
+)
+
+
+def get_lead_list() -> list[dict]:
+    """Lightweight lead rows for the admin table (newest first): `LEAD_LIST_COLUMNS` only."""
+    return _fetch_all(f"SELECT {', '.join(LEAD_LIST_COLUMNS)} FROM leads ORDER BY id DESC")
+
+
+def get_dashboard_kpis() -> dict[str, int]:
+    """Admin KPI counts computed in SQL (one aggregate query, no rows loaded).
+
+    Returns:
+        total_leads, hot_leads, warm_leads, cold_leads, followups_to_approve
+        (followup_status 'Draft Ready') and pending_handoffs (handoff status 'Pending').
+    """
+    row = _fetch_one(
+        """
+        SELECT COUNT(*)                                              AS total_leads,
+               COALESCE(SUM(lead_score = 'Hot'), 0)                  AS hot_leads,
+               COALESCE(SUM(lead_score = 'Warm'), 0)                 AS warm_leads,
+               COALESCE(SUM(lead_score = 'Cold'), 0)                 AS cold_leads,
+               COALESCE(SUM(followup_status = 'Draft Ready'), 0)     AS followups_to_approve,
+               (SELECT COUNT(*) FROM handoff_requests WHERE status = 'Pending') AS pending_handoffs
+        FROM leads
+        """
+    )
+    return {key: int(value) for key, value in (row or {}).items()}
+
+
 def get_lead(lead_id: int) -> dict | None:
     """One lead by id, or None."""
     return _fetch_one("SELECT * FROM leads WHERE id = ?", (lead_id,))
@@ -465,12 +571,13 @@ def update_proposal_draft(lead_id: int, proposal_draft: str) -> bool:
 def save_followup_draft(lead_id: int, followup_draft: str) -> bool:
     """Save a (new or edited) follow-up draft and reset it to 'Draft Ready'.
 
-    Any edit requires fresh approval. A draft that is currently being sent cannot be edited.
+    Any edit requires fresh approval. A draft that is being sent, or whose delivery outcome
+    is under review, cannot be edited (that could lead to a duplicate send).
     """
     with _transaction() as conn:
         return conn.execute(
             "UPDATE leads SET followup_draft = ?, followup_status = 'Draft Ready' "
-            "WHERE id = ? AND followup_status != 'Sending'",
+            "WHERE id = ? AND followup_status NOT IN ('Sending', 'Needs Review')",
             (followup_draft, lead_id),
         ).rowcount > 0
 
@@ -485,13 +592,71 @@ def approve_followup(lead_id: int) -> bool:
         ).rowcount > 0
 
 
-def claim_followup_send(lead_id: int) -> bool:
-    """Atomically move 'Approved' -> 'Sending'. Only one caller can ever win the claim."""
+def claim_followup_send(lead_id: int, message_id: str = "") -> bool:
+    """Atomically move 'Approved' -> 'Sending'. Only one caller can ever win the claim.
+
+    Records when the send started (to detect crashes) and the Message-ID that will be put on
+    the email (so an admin can look for it in the sender's mailbox during manual review).
+    """
     with _transaction(immediate=True) as conn:
         return conn.execute(
-            "UPDATE leads SET followup_status = 'Sending' WHERE id = ? "
-            "AND followup_status = 'Approved'",
-            (lead_id,),
+            "UPDATE leads SET followup_status = 'Sending', followup_sending_at = ?, "
+            "followup_message_id = ? WHERE id = ? AND followup_status = 'Approved'",
+            (_now_iso(), message_id, lead_id),
+        ).rowcount > 0
+
+
+def is_followup_send_stale(lead: dict, now: datetime | None = None) -> bool:
+    """True if a lead has been 'Sending' longer than `FOLLOWUP_SEND_STALE_AFTER`.
+
+    A missing or unparseable start time counts as stale (the send cannot still be running).
+    """
+    if lead.get("followup_status") != "Sending":
+        return False
+    started = lead.get("followup_sending_at") or ""
+    try:
+        started_at = datetime.fromisoformat(started)
+    except ValueError:
+        return True
+    return (now or datetime.now(timezone.utc)) - started_at > FOLLOWUP_SEND_STALE_AFTER
+
+
+def mark_stale_followup_for_review(lead_id: int) -> bool:
+    """Admin recovery: move a STALE 'Sending' follow-up to 'Needs Review'. Never resends.
+
+    The delivery outcome is unknown (the SMTP server may have accepted the email before the
+    app stopped), so it is not treated as failed. The status check, staleness check and
+    update happen in one locked transaction, so an in-progress send is never interrupted.
+
+    Returns:
+        True if the follow-up was moved to 'Needs Review'.
+    """
+    cutoff = _now_iso(-FOLLOWUP_SEND_STALE_AFTER)
+    with _transaction(immediate=True) as conn:
+        return conn.execute(
+            "UPDATE leads SET followup_status = 'Needs Review' WHERE id = ? "
+            "AND followup_status = 'Sending' "
+            "AND (followup_sending_at IS NULL OR followup_sending_at = '' "
+            "     OR followup_sending_at < ?)",
+            (lead_id, cutoff),
+        ).rowcount > 0
+
+
+def resolve_followup_review(lead_id: int, delivered: bool) -> bool:
+    """Admin decision after checking the mailbox for an uncertain send.
+
+    delivered=True  -> 'Approved & Sent' (the email was found; nothing more to do).
+    delivered=False -> 'Send Failed' (confirmed not delivered; a resend still requires a
+                       fresh approval, so nothing is ever resent automatically).
+
+    Returns:
+        True if the follow-up was in 'Needs Review' and has been resolved.
+    """
+    new_status = "Approved & Sent" if delivered else "Send Failed"
+    with _transaction(immediate=True) as conn:
+        return conn.execute(
+            "UPDATE leads SET followup_status = ? WHERE id = ? AND followup_status = 'Needs Review'",
+            (new_status, lead_id),
         ).rowcount > 0
 
 
@@ -512,6 +677,47 @@ def update_followup_status(lead_id: int, new_status: str,
                 "UPDATE leads SET followup_status = ?, followup_draft = ? WHERE id = ?",
                 (new_status, updated_draft, lead_id))
         return cur.rowcount > 0
+
+
+# --------------------------------------------------------------------------------------------
+# Gemini usage quota
+# --------------------------------------------------------------------------------------------
+
+def usage_date() -> str:
+    """Today's quota day: the UTC calendar date (same clock as every stored timestamp)."""
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+def reserve_gemini_request(daily_limit: int) -> bool:
+    """Atomically reserve one Gemini request in today's quota.
+
+    The increment happens in a single conditional UPDATE inside a BEGIN IMMEDIATE transaction,
+    so concurrent sessions can never push the count above `daily_limit`.
+
+    Returns:
+        True if a slot was reserved, False if today's limit is already reached.
+    """
+    if daily_limit <= 0:
+        return False
+    day = usage_date()
+    with _transaction(immediate=True) as conn:
+        conn.execute(_USAGE_TABLE.strip())
+        conn.execute("INSERT OR IGNORE INTO gemini_usage (usage_date, request_count) VALUES (?, 0)",
+                     (day,))
+        return conn.execute(
+            "UPDATE gemini_usage SET request_count = request_count + 1 "
+            "WHERE usage_date = ? AND request_count < ?",
+            (day, daily_limit),
+        ).rowcount == 1
+
+
+def get_gemini_usage(day: str | None = None) -> int:
+    """Gemini requests reserved on `day` (default: today, UTC). 0 if none."""
+    with closing(_get_connection()) as conn:
+        conn.execute(_USAGE_TABLE.strip())
+        row = conn.execute("SELECT request_count FROM gemini_usage WHERE usage_date = ?",
+                           (day or usage_date(),)).fetchone()
+    return int(row["request_count"]) if row else 0
 
 
 # --------------------------------------------------------------------------------------------

@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from dataclasses import dataclass, field
 
 from google import genai
@@ -24,6 +23,8 @@ from pydantic import BaseModel, Field, ValidationError
 from app.catalog import ENTERPRISE_SERVICE, SERVICES
 from app.config import Config, is_real_value, load_knowledge_base
 from app.conversation import parse_context
+from app.gemini_support import describe_api_error, reserve_gemini_request
+from app.grounding import find_amounts, ungrounded_amounts  # noqa: F401  (shared parser, re-exported)
 
 logger = logging.getLogger(__name__)
 
@@ -34,23 +35,10 @@ FOLLOWUP_SCENARIOS: dict[str, str] = {
     "need_info": "Request missing information",
 }
 TO_CONFIRM = "To be confirmed with the customer"
-_AMOUNT = re.compile(r"(₹|\$|Rs\.?\s?|INR\s?|USD\s?)\s?(\d[\d,]*)")
 
 
-def _amount_key(symbol: str, digits: str) -> tuple[str, str]:
-    """Normalise a currency amount for comparison (('INR', '25000'), ('USD', '300'))."""
-    currency = "USD" if symbol.strip().upper().startswith(("$", "USD")) else "INR"
-    return currency, digits.replace(",", "")
-
-
-def find_amounts(text: str) -> set[tuple[str, str]]:
-    """All currency amounts mentioned in `text`, normalised."""
-    return {_amount_key(s, d) for s, d in _AMOUNT.findall(text or "")}
-
-
-def ungrounded_amounts(text: str, knowledge_base: str) -> set[tuple[str, str]]:
-    """Amounts in `text` that do not appear anywhere in the knowledge base."""
-    return find_amounts(text) - find_amounts(knowledge_base)
+class UsageLimitError(RuntimeError):
+    """The global daily Gemini request limit is reached; no request was sent."""
 
 
 @dataclass
@@ -199,6 +187,9 @@ class RevenueAI:
     def _generate(self, schema: type[BaseModel], task: str, lead: dict) -> BaseModel:
         """Call Gemini for a structured draft. Raises on any failure."""
         assert self._client is not None
+        # Drafts count toward the global daily Gemini limit (not the customer session limit).
+        if not reserve_gemini_request(session_request_count=None).allowed:
+            raise UsageLimitError("Daily Gemini request limit reached.")
         response = self._client.models.generate_content(
             model=self.model,
             contents=[types.Content(role="user", parts=[types.Part(text=(
@@ -243,8 +234,11 @@ class RevenueAI:
                                ["Gemini is not configured; generated from the service catalog."])
         try:
             d = self._generate(_ProposalSchema, "Write a proposal draft for this lead.", lead)
+        except UsageLimitError:
+            return DraftResult(template, "template",
+                               ["Daily AI request limit reached; generated from the service catalog."])
         except Exception as exc:
-            logger.warning("Proposal generation failed: %s", type(exc).__name__)
+            logger.warning("Proposal generation failed: %s", describe_api_error(exc))
             return DraftResult(template, "template",
                                [f"AI generation failed ({type(exc).__name__}); template used."])
         bullet = lambda items: "\n".join(f"   - {i}" for i in items) or "   - (none)"  # noqa: E731
@@ -267,8 +261,11 @@ class RevenueAI:
                 f"{FOLLOWUP_SCENARIOS[scenario]}. No commitments beyond the knowledge base.")
         try:
             d = self._generate(_FollowupSchema, task, lead)
+        except UsageLimitError:
+            return DraftResult(template, "template",
+                               ["Daily AI request limit reached; generated from a template."])
         except Exception as exc:
-            logger.warning("Follow-up generation failed: %s", type(exc).__name__)
+            logger.warning("Follow-up generation failed: %s", describe_api_error(exc))
             return DraftResult(template, "template",
                                [f"AI generation failed ({type(exc).__name__}); template used."])
         text = f"Subject: {' '.join(d.subject.split())}\n\n{d.body.strip()}"

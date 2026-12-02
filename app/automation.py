@@ -26,6 +26,7 @@ import sqlite3
 import ssl
 from dataclasses import dataclass
 from email.message import EmailMessage
+from email.utils import make_msgid
 
 from pydantic import ValidationError
 
@@ -88,8 +89,12 @@ def is_smtp_configured() -> bool:
     return all(is_real_value(v) and v.strip() not in PLACEHOLDER_SMTP_VALUES for v in values)
 
 
-def send_email(to_email: str, subject: str, body: str) -> tuple[bool, str]:
+def send_email(to_email: str, subject: str, body: str, message_id: str = "") -> tuple[bool, str]:
     """Send a plain-text email over SMTP + STARTTLS.
+
+    Args:
+        message_id: Optional Message-ID header (used for follow-ups so an admin can find the
+            exact email in the sender's mailbox if the delivery outcome is uncertain).
 
     Returns:
         (True, "Sent") or (False, "Failed: <ErrorType>"). Only the error type is reported,
@@ -102,6 +107,8 @@ def send_email(to_email: str, subject: str, body: str) -> tuple[bool, str]:
         message["From"] = f"NexiaFlow Solutions <{Config.SMTP_EMAIL}>"
         message["To"] = to_email
         message["Subject"] = subject
+        if message_id:
+            message["Message-ID"] = message_id
         message.set_content(body)
         with smtplib.SMTP(Config.SMTP_SERVER, Config.SMTP_PORT, timeout=SMTP_TIMEOUT_SECONDS) as server:
             server.starttls(context=ssl.create_default_context())
@@ -288,17 +295,26 @@ def send_followup_email(lead_id: int) -> tuple[bool, str]:
     if not is_smtp_configured():
         return False, ("Email delivery is not configured (SMTP settings missing). The approved "
                        "draft is saved; nothing was sent.")
-    if lead.get("followup_status") != "Approved":
+    status = lead.get("followup_status")
+    if status == "Sending":
+        return False, "This follow-up is already being sent; nothing was sent again."
+    if status == "Needs Review":
+        return False, ("The previous send attempt has an unknown outcome. Resolve the manual "
+                       "review first; nothing was sent.")
+    if status != "Approved":
         return False, "Approve the follow-up draft before sending."
     if not is_valid_email(lead.get("email") or ""):
         return False, "The lead's email address is invalid; nothing was sent."
     subject, body = split_followup(lead.get("followup_draft") or "")
     if not body:
         return False, "The follow-up draft is empty; nothing was sent."
-    if not db.claim_followup_send(lead_id):
+    message_id = make_msgid(domain="nexiaflow.example.com")
+    if not db.claim_followup_send(lead_id, message_id):
         return False, "This follow-up is already being sent or is no longer approved."
 
-    ok, detail = send_email(lead["email"], subject, body)
+    # From here until the final status is written the outcome is uncertain. If the app stops
+    # in this window the lead stays 'Sending' and is recovered via manual review, never resent.
+    ok, detail = send_email(lead["email"], subject, body, message_id)
     try:
         db.update_followup_status(lead_id, "Approved & Sent" if ok else "Send Failed")
     except sqlite3.Error as exc:
@@ -307,3 +323,38 @@ def send_followup_email(lead_id: int) -> tuple[bool, str]:
               status="Success" if ok else "Failed", lead_id=lead_id)
     return ok, ("Follow-up email sent." if ok else
                 f"Sending failed ({detail}). The draft is kept; re-approve to retry.")
+
+
+def recover_stale_followup(lead_id: int) -> tuple[bool, str]:
+    """Admin recovery for a follow-up stuck in 'Sending' after a crash. Never resends.
+
+    Only a STALE send (older than `db.FOLLOWUP_SEND_STALE_AFTER`) can be recovered; it moves to
+    'Needs Review' because the email may already have been delivered.
+    """
+    lead = db.get_lead(lead_id)
+    if lead is None:
+        return False, "Lead not found."
+    if lead.get("followup_status") != "Sending":
+        return False, "This follow-up is not stuck in 'Sending'."
+    if not db.is_followup_send_stale(lead):
+        return False, "This send started recently and may still be in progress. Try again later."
+    if not db.mark_stale_followup_for_review(lead_id):
+        return False, "The follow-up status changed in the meantime; nothing was modified."
+    _safe_log("Follow-up Recovery",
+              f"Stale send (started {lead.get('followup_sending_at') or 'unknown'}, Message-ID "
+              f"{lead.get('followup_message_id') or 'unknown'}) marked for manual review; "
+              "not resent.", status="Pending", lead_id=lead_id)
+    return True, ("Marked for manual review. The email was NOT resent. Check the sender's Sent "
+                  "folder for the Message-ID shown, then record the outcome.")
+
+
+def resolve_followup_review(lead_id: int, delivered: bool) -> tuple[bool, str]:
+    """Record the admin's verified outcome for a follow-up in 'Needs Review'."""
+    if not db.resolve_followup_review(lead_id, delivered):
+        return False, "This follow-up is not awaiting manual review."
+    _safe_log("Follow-up Review Resolved",
+              "Admin confirmed the email WAS delivered." if delivered else
+              "Admin confirmed the email was NOT delivered; re-approval required before resending.",
+              status="Success", lead_id=lead_id)
+    return True, ("Recorded as sent." if delivered else
+                  "Recorded as not delivered. Re-approve the draft if you want to send it.")

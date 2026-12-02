@@ -20,14 +20,14 @@
 | 2:40–3:30 | **Chat-to-Quote & handoff** | Click **Get a Quote / Consultation** → form is pre-filled; add name/email, adjust a field, submit → confirmation shows a random reference, **no internal score**. Back in chat: *Can you deploy an air-gapped on-prem LLM?* → assistant escalates; submit the handoff form. |
 | 3:30–4:40 | **Admin dashboard** | Log in. KPIs → select the new lead → *Qualification*: 100-point breakdown with reasons and gates. *Details & conversation*: transcript and summary saved from the chat. *Handoffs* tab: reason, summary, transcript, linked lead. Show the *Activity* tab audit trail. |
 | 4:40–5:40 | **Proposal & follow-up** | *Generate proposal draft* — prices only from the KB, missing items marked "to be confirmed". *Generate follow-up draft* → edit a line → **Save** → **Approve** → **Send** (or show the "not configured" message). Explain: nothing is emailed without owner approval, and it can only be sent once. |
-| 5:40–6:30 | **Architecture & close** | Show the component diagram: Streamlit, Gemini with JSON schemas, SQLite with transactions, SMTP. Key differentiator: one connected revenue workflow with explainable scoring and human approval. Mention 126 offline tests. |
+| 5:40–6:30 | **Architecture & close** | Show the component diagram: Streamlit, Gemini with JSON schemas, SQLite with transactions, SMTP. Key differentiator: one connected revenue workflow with explainable scoring and human approval. Mention 277 offline tests. |
 
 Only demonstrate what you have verified on the actual deployment.
 
 ## Short explanations
 
 **Why this stack?** Streamlit gives a chat UI, forms and an admin dashboard in one Python
-codebase with free hosting. Gemini 2.5 Flash is fast, cheap and supports JSON-schema output.
+codebase with free hosting. Gemini (`gemini-3.5-flash-lite` by default) is fast, cheap and supports JSON-schema output.
 SQLite needs no server and supports transactions. Everything is explainable in an interview —
 no frameworks added just to look advanced.
 
