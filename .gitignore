@@ -1,5 +1,6 @@
 # Secrets
 .env
+.streamlit/secrets.toml
 
 # Python artifacts
 __pycache__/
@@ -11,9 +12,10 @@ __pycache__/
 .venv/
 venv/
 
-# Local SQLite databases
+# Local SQLite databases and backups (contain customer data)
 data/*.db
 data/*.sqlite
+data/backups/
 
 # OS files
 .DS_Store

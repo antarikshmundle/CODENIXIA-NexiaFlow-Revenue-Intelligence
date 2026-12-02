@@ -1,11 +1,16 @@
-"""Streamlit entry point for the Business Growth Copilot (NexiaFlow Solutions).
+"""Streamlit entry point for NexiaFlow AI — AI Revenue Intelligence Platform.
 
 Run from the project root with:
     streamlit run app/main.py
 
-This module only handles UI concerns: page setup, startup initialisation, sidebar
-navigation and rendering of each view. Configuration lives in `app.config`, the grounded
-Gemini assistant in `app.agent`, and all persistence in `app.database`.
+Customer views live here (the admin view is in `app/admin_view.py`):
+    * AI Business Assistant — grounded multi-turn chat that extracts lead details, asks
+      sensible follow-up questions, and offers Chat-to-Quote and Human Handoff.
+    * Get a Quote / Consultation — the lead form (optionally pre-filled from the chat; the
+      customer reviews and submits explicitly).
+
+Audience separation: customer pages never show internal tiers or scores. Customer-provided text
+is rendered literally (`st.text`), never as Markdown.
 """
 
 from __future__ import annotations
@@ -13,52 +18,101 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-# `streamlit run app/main.py` puts `app/` (not the project root) on sys.path. Add the root so
-# absolute imports such as `from app.config import Config` resolve.
+# `streamlit run app/main.py` puts `app/` (not the project root) on sys.path.
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-import hmac  # noqa: E402
-import re  # noqa: E402
+import sqlite3  # noqa: E402
 
 import streamlit as st  # noqa: E402
+from pydantic import ValidationError  # noqa: E402
 
+from app import admin_view  # noqa: E402
 from app import database as db  # noqa: E402
-from app.agent import REASON_LLM_UNAVAILABLE, AssistantResponse, BusinessAssistant  # noqa: E402
+from app.agent import AssistantResponse, BusinessAssistant  # noqa: E402
+from app.automation import (  # noqa: E402
+    EMAIL_NOT_RESENT,
+    EMAIL_SENT,
+    EMAIL_SKIPPED,
+    AutomationResult,
+    LeadValidationError,
+    process_new_lead,
+)
+from app.catalog import (  # noqa: E402
+    BUDGET_CHOICES,
+    NOT_SPECIFIED,
+    SELECT_SERVICE,
+    SERVICE_CHOICES,
+    TIMELINE_CHOICES,
+)
 from app.config import Config, load_knowledge_base  # noqa: E402
+from app.conversation import (  # noqa: E402
+    FIELD_LABELS,
+    LeadDetails,
+    build_context_json,
+    fallback_summary,
+    merge_details,
+    missing_fields,
+)
+from app.ui_common import (  # noqa: E402
+    NAV_KEY,
+    VIEW_ADMIN,
+    VIEW_ASSISTANT,
+    VIEW_QUOTE,
+    VIEWS,
+    apply_pending_navigation,
+    go_to,
+    text_fields,
+)
+from app.validation import (  # noqa: E402
+    MAX_CHAT_MESSAGE,
+    MAX_COMPANY,
+    MAX_EMAIL,
+    MAX_NAME,
+    MAX_PHONE,
+    MAX_QUESTION,
+    MAX_REQUIREMENTS,
+    HandoffSubmission,
+    error_messages,
+)
 
-VIEW_ASSISTANT = "AI Business Assistant"
-VIEW_QUOTE = "Get a Quote / Consultation"
-VIEW_ADMIN = "Admin Dashboard"
-VIEWS: tuple[str, ...] = (VIEW_ASSISTANT, VIEW_QUOTE, VIEW_ADMIN)
+# Session-state keys (customer side)
+CHAT_KEY = "chat_messages"
+DETAILS_KEY = "lead_details"
+SUMMARY_KEY = "conversation_summary"
+ASKED_KEY = "asked_fields"
+SHOW_HANDOFF_KEY = "show_handoff_form"
+HANDOFF_REASON_KEY = "handoff_reason"
+HANDOFF_PREFILL_KEY = "_handoff_prefill"
+HANDOFF_RESET_KEY = "_handoff_reset"
+CHAT_FLASH_KEY = "assistant_flash_message"
+QUOTE_PREFILL_KEY = "_quote_prefill"
+QUOTE_RESET_KEY = "_quote_reset"
+QUOTE_FROM_CHAT_KEY = "quote_from_chat"
+QUOTE_SAVED_KEY = "_quote_saved_values"
+LAST_LEAD_KEY = "last_lead_result"
+LAST_LEAD_ID_KEY = "last_lead_id"
+SUBMISSIONS_KEY = "quote_submissions"
+MAX_SUBMISSIONS_PER_SESSION = 5
 
-# Session-state keys
-_AUTH_KEY = "admin_authenticated"
-_FLASH_KEY = "admin_flash_message"
-_CHAT_KEY = "chat_messages"
-_SHOW_HANDOFF_KEY = "show_handoff_form"
-_PREFILL_KEY = "handoff_prefill_question"
-_CHAT_FLASH_KEY = "assistant_flash_message"
+QUOTE_FIELDS: dict[str, str] = {  # widget key -> default value
+    "q_name": "", "q_email": "", "q_company": "", "q_phone": "",
+    "q_service": SELECT_SERVICE, "q_budget": NOT_SPECIFIED, "q_timeline": NOT_SPECIFIED,
+    "q_requirements": "",
+}
+HANDOFF_FIELDS: dict[str, str] = {"h_name": "", "h_email": "", "h_question": ""}
 
 GREETING = (
     "👋 Hi! I'm the **NexiaFlow Solutions** AI Business Assistant. Ask me about our AI "
-    "chatbots, workflow & CRM automation, custom LLM solutions, pricing, onboarding, or "
-    "policies. If I can't answer something, I'll connect you with a human specialist."
+    "chatbots, workflow & CRM automation, custom LLM solutions, pricing, onboarding or policies. "
+    "When you're ready, I can turn our conversation into a quote request."
 )
 SAMPLE_PROMPTS: tuple[str, ...] = (
     "What services and pricing tiers do you offer?",
     "What is your onboarding process and SLA?",
-    "Can you deploy a custom air-gapped Enterprise LLM?",
+    "We need a support chatbot for our online store",
 )
-_EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-_LOG_PREVIEW_CHARS = 120
-
-
-def _truncate(text: str, limit: int = _LOG_PREVIEW_CHARS) -> str:
-    """Shorten `text` to `limit` characters (single line) for activity log descriptions."""
-    text = " ".join(text.split())
-    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
 # --------------------------------------------------------------------------------------------
@@ -66,20 +120,13 @@ def _truncate(text: str, limit: int = _LOG_PREVIEW_CHARS) -> str:
 # --------------------------------------------------------------------------------------------
 
 def initialise_app() -> bool:
-    """Create tables and seed demo data, reporting any failure in the UI.
-
-    Both calls are idempotent and cheap, so they run on every rerun; this also recovers
-    automatically if the database file is deleted while the app is running.
-
-    Returns:
-        True if the database is ready, False otherwise.
-    """
+    """Create/migrate tables and seed demo data into an EMPTY database only."""
     try:
         db.init_db()
         db.seed_demo_data_if_empty()
         return True
-    except Exception as exc:  # show any startup problem instead of crashing
-        st.error(f"Startup failed while initialising the database: {exc}")
+    except sqlite3.Error as exc:
+        st.error(f"Startup failed while initialising the database ({type(exc).__name__}).")
         return False
 
 
@@ -89,350 +136,364 @@ def get_assistant() -> BusinessAssistant:
     return BusinessAssistant()
 
 
+def _safe_log(event_type: str, description: str, status: str = "Success") -> None:
+    """Activity log that never breaks the customer experience."""
+    try:
+        db.log_activity(event_type=event_type, description=description, status=status)
+    except sqlite3.Error:
+        pass
+
+
+def _truncate(text: str, limit: int = 120) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
 # --------------------------------------------------------------------------------------------
-# View: AI Business Assistant
+# Chat state
 # --------------------------------------------------------------------------------------------
 
 def _init_chat_state() -> None:
-    """Initialise chat-related session state on first visit."""
-    st.session_state.setdefault(_CHAT_KEY, [{"role": "assistant", "content": GREETING}])
-    st.session_state.setdefault(_SHOW_HANDOFF_KEY, False)
-    st.session_state.setdefault(_PREFILL_KEY, "")
+    st.session_state.setdefault(CHAT_KEY, [{"role": "assistant", "content": GREETING}])
+    st.session_state.setdefault(DETAILS_KEY, LeadDetails().model_dump())
+    st.session_state.setdefault(SUMMARY_KEY, "")
+    st.session_state.setdefault(ASKED_KEY, [])
+    st.session_state.setdefault(SHOW_HANDOFF_KEY, False)
+    st.session_state.setdefault(HANDOFF_REASON_KEY, "")
+
+
+def _details() -> LeadDetails:
+    return LeadDetails(**st.session_state.get(DETAILS_KEY, {}))
+
+
+def _summary() -> str:
+    return st.session_state.get(SUMMARY_KEY) or fallback_summary(_details())
 
 
 def _reset_chat() -> None:
-    """Clear the conversation and hide the handoff form."""
-    st.session_state[_CHAT_KEY] = [{"role": "assistant", "content": GREETING}]
-    st.session_state[_SHOW_HANDOFF_KEY] = False
-    st.session_state[_PREFILL_KEY] = ""
+    """Start a fresh conversation and drop anything derived from the old one."""
+    st.session_state[CHAT_KEY] = [{"role": "assistant", "content": GREETING}]
+    st.session_state[DETAILS_KEY] = LeadDetails().model_dump()
+    st.session_state[SUMMARY_KEY] = ""
+    st.session_state[ASKED_KEY] = []
+    st.session_state[SHOW_HANDOFF_KEY] = False
+    st.session_state[HANDOFF_REASON_KEY] = ""
+    for key in (QUOTE_PREFILL_KEY, QUOTE_FROM_CHAT_KEY, HANDOFF_PREFILL_KEY):
+        st.session_state.pop(key, None)
 
 
-def _safe_log(event_type: str, description: str, status: str = "Success") -> None:
-    """Write an activity log entry without letting a DB error break the chat."""
-    try:
-        db.log_activity(event_type=event_type, description=description, status=status)
-    except Exception as exc:
-        st.warning(f"Could not record activity log: {exc}")
+def _open_handoff(reason: str, question: str = "") -> None:
+    """Show the handoff form, pre-filled with what we know (applied before it renders)."""
+    details = _details()
+    st.session_state[SHOW_HANDOFF_KEY] = True
+    st.session_state[HANDOFF_REASON_KEY] = reason
+    st.session_state[HANDOFF_PREFILL_KEY] = {
+        "h_name": details.name, "h_email": details.email,
+        "h_question": question or details.requirements,
+    }
 
 
 def _handle_user_message(user_message: str) -> None:
-    """Send a message to the assistant, render the exchange, and trigger escalation if needed.
-
-    Args:
-        user_message: The question typed by the user or chosen from the sample prompts.
-    """
-    messages: list[dict[str, str]] = st.session_state[_CHAT_KEY]
-    history = list(messages)  # context sent to the model, excluding the new message
+    """Run one chat turn: ask the assistant, merge extracted details, maybe open handoff."""
+    messages: list[dict[str, str]] = st.session_state[CHAT_KEY]
+    history = list(messages)
+    known = _details()
     messages.append({"role": "user", "content": user_message})
     with st.chat_message("user"):
-        st.markdown(user_message)
+        st.text(user_message)
 
     with st.chat_message("assistant"):
         with st.spinner("Checking NexiaFlow knowledge base..."):
             try:
-                response = get_assistant().generate_response(user_message, history)
-            except Exception as exc:  # e.g. knowledge base missing when creating the assistant
+                response = get_assistant().generate_response(
+                    user_message, history, known, st.session_state[ASKED_KEY])
+            except (FileNotFoundError, OSError):
                 response = AssistantResponse(
-                    reply=f"Sorry, the assistant could not start ({exc}). "
+                    reply="Sorry, the assistant could not load the company knowledge base. "
                           "A human specialist can help you instead.",
-                    needs_human_handoff=True,
-                    escalation_reason="Assistant initialisation failed",
-                )
+                    needs_human_handoff=True, escalation_reason="Knowledge base unavailable",
+                    ai_available=False)
         st.markdown(response.reply)
     messages.append({"role": "assistant", "content": response.reply})
 
-    service_failed = response.escalation_reason == REASON_LLM_UNAVAILABLE
-    _safe_log(
-        "Chat Query",
-        f"Q: {_truncate(user_message)} | Escalated: {'Yes' if response.needs_human_handoff else 'No'}",
-        status="Failed" if service_failed else "Success",
-    )
+    merged = merge_details(known, response.details)
+    st.session_state[DETAILS_KEY] = merged.model_dump()
+    if response.conversation_summary:
+        st.session_state[SUMMARY_KEY] = response.conversation_summary
+    # If the assistant asked a question, remember the top missing detail as "asked".
+    still_missing = missing_fields(merged)
+    if response.ai_available and "?" in response.reply and still_missing:
+        asked = st.session_state[ASKED_KEY]
+        if still_missing[0] not in asked:
+            asked.append(still_missing[0])
 
+    _safe_log("Chat Query",
+              f"Q: {_truncate(user_message)} | intent={response.intent} | "
+              f"handoff={'yes' if response.needs_human_handoff else 'no'}",
+              status="Success" if response.ai_available else "Skipped")
     if response.needs_human_handoff:
-        st.session_state[_SHOW_HANDOFF_KEY] = True
-        st.session_state[_PREFILL_KEY] = user_message
-        _safe_log(
-            "Escalation Triggered",
-            f"Reason: {response.escalation_reason or 'Not specified'}",
-            status="Pending",
-        )
+        _open_handoff(response.escalation_reason or "Escalated by assistant", user_message)
+        _safe_log("Escalation Triggered", f"Reason: {response.escalation_reason}", "Pending")
+
+
+def _start_quote_from_chat() -> None:
+    """Chat-to-Quote: queue the extracted details as form prefill, then navigate."""
+    d = _details()
+    st.session_state[QUOTE_PREFILL_KEY] = {
+        "q_name": d.name, "q_email": d.email, "q_company": d.company, "q_phone": d.phone,
+        "q_service": d.service_interest, "q_budget": d.budget_range, "q_timeline": d.timeline,
+        "q_requirements": d.requirements,
+    }
+    st.session_state[QUOTE_FROM_CHAT_KEY] = True
+    st.session_state.pop(LAST_LEAD_KEY, None)  # don't show an older confirmation
+    go_to(VIEW_QUOTE)
+
+
+# --------------------------------------------------------------------------------------------
+# Human handoff form
+# --------------------------------------------------------------------------------------------
+
+def _prepare_form_state(fields: dict[str, str], prefill_key: str, reset_key: str,
+                        saved_key: str | None = None) -> None:
+    """Before a form renders: reset it if requested, restore committed values, then fill
+    only EMPTY fields from a prefill (manual entries always win).
+
+    Streamlit drops widget state when a view is not rendered, so committed values are mirrored
+    under `saved_key` (see `_remember_form_values`) and restored here.
+    """
+    if st.session_state.pop(reset_key, False):
+        for key, default in fields.items():
+            st.session_state[key] = default
+        if saved_key:
+            st.session_state.pop(saved_key, None)
+    saved = st.session_state.get(saved_key, {}) if saved_key else {}
+    for key, default in fields.items():
+        if key not in st.session_state:
+            st.session_state[key] = saved.get(key, default)
+    prefill = st.session_state.pop(prefill_key, None) or {}
+    for key, value in prefill.items():
+        if value and st.session_state.get(key) in ("", fields.get(key)):
+            st.session_state[key] = value
 
 
 def _render_handoff_form() -> None:
-    """Render the inline human handoff form and save valid submissions to SQLite."""
-    st.warning(
-        "🙋 **Talk to a human specialist.** Share your details and a NexiaFlow specialist "
-        "will reply within 24 hours on business days (Mon–Fri, 9:00 AM – 6:00 PM IST)."
-    )
+    """Inline human handoff form; stores the request with conversation context."""
+    _prepare_form_state(HANDOFF_FIELDS, HANDOFF_PREFILL_KEY, HANDOFF_RESET_KEY)
+    st.warning("🙋 **Talk to a human specialist.** Share your details and a NexiaFlow specialist "
+               "will reply within 24 hours on business days (Mon–Fri, 9:00 AM – 6:00 PM IST). "
+               "Your conversation so far will be shared with them.")
     with st.form("human_handoff_form"):
-        name = st.text_input("Your Name *")
-        email = st.text_input("Work Email *")
-        question = st.text_area(
-            "Question / Project Details *", value=st.session_state[_PREFILL_KEY], height=120
-        )
+        st.text_input("Your Name *", key="h_name", max_chars=MAX_NAME)
+        st.text_input("Work Email *", key="h_email", max_chars=MAX_EMAIL)
+        st.text_area("Question / Project Details *", key="h_question", height=110,
+                     max_chars=MAX_QUESTION)
         col_submit, col_cancel = st.columns(2)
         submitted = col_submit.form_submit_button("Request a Specialist", type="primary")
         cancelled = col_cancel.form_submit_button("Cancel")
 
     if cancelled:
-        st.session_state[_SHOW_HANDOFF_KEY] = False
+        st.session_state[SHOW_HANDOFF_KEY] = False
         st.rerun()
     if not submitted:
         return
-
-    name, email, question = name.strip(), email.strip(), question.strip()
-    errors: list[str] = []
-    if not name:
-        errors.append("Please enter your name.")
-    if not _EMAIL_PATTERN.match(email):
-        errors.append("Please enter a valid work email address.")
-    if not question:
-        errors.append("Please describe your question or project.")
-    if errors:
-        for error in errors:
-            st.error(error)
-        return
-
     try:
-        handoff_id = db.insert_handoff_request(name, email, question)
-        db.log_activity(
-            event_type="Human Handoff",
-            description=f"Handoff #{handoff_id} created for {name} ({email})",
-            status="Pending",
-        )
-    except Exception as exc:
-        st.error(f"Could not save your request. Please try again. ({exc})")
+        handoff = HandoffSubmission(user_name=st.session_state.h_name,
+                                    user_email=st.session_state.h_email,
+                                    question=st.session_state.h_question)
+    except ValidationError as exc:
+        for message in error_messages(exc):
+            st.error(message)
         return
-
-    st.session_state[_SHOW_HANDOFF_KEY] = False
-    st.session_state[_PREFILL_KEY] = ""
-    st.session_state[_CHAT_FLASH_KEY] = (
-        f"✅ Thanks, {name}! Your request (#{handoff_id}) has been sent to a NexiaFlow "
-        f"specialist, who will reply to {email} within 24 hours on business days."
-    )
+    summary = _summary()
+    context = build_context_json(st.session_state[CHAT_KEY], _details(), summary, "human_handoff")
+    try:
+        _, reference = db.create_handoff(
+            handoff.user_name, handoff.user_email, handoff.question, summary, context,
+            st.session_state.get(HANDOFF_REASON_KEY) or "Customer requested a specialist",
+            st.session_state.get(LAST_LEAD_ID_KEY))
+    except sqlite3.Error:
+        st.error("Sorry, we couldn't save your request — nothing was stored. Please try again.")
+        return
+    st.session_state[SHOW_HANDOFF_KEY] = False
+    st.session_state[HANDOFF_RESET_KEY] = True
+    st.session_state[CHAT_FLASH_KEY] = (
+        f"✅ Your request has been sent to a NexiaFlow specialist (reference {reference}). "
+        "We'll reply by email within 24 hours on business days.")
     st.rerun()
 
 
+# --------------------------------------------------------------------------------------------
+# View: AI Business Assistant
+# --------------------------------------------------------------------------------------------
+
 def render_assistant_view() -> None:
-    """Grounded AI chat assistant with sample prompts and inline human handoff."""
+    """Grounded multi-turn chat with Chat-to-Quote and Human Handoff."""
     _init_chat_state()
-
     st.header("🤖 AI Business Assistant")
-    st.write(
-        "Ask about NexiaFlow Solutions' services, pricing, onboarding and policies. Answers "
-        "come only from our official knowledge base. Anything else is routed to a human "
-        "specialist."
-    )
+    st.write("Ask about NexiaFlow Solutions' services, pricing, onboarding and policies. Answers "
+             "come only from our official knowledge base.")
+    if not Config.gemini_configured():
+        st.warning("The AI assistant is not configured on this deployment (missing Gemini API "
+                   "key). You can still request a quote or talk to a specialist.")
 
-    col_clear, col_human, _ = st.columns([1, 2, 3])
-    if col_clear.button("Clear Chat", width="stretch"):
+    col_clear, col_quote, col_human = st.columns(3)
+    if col_clear.button("🧹 Clear Chat", width="stretch", key="btn_clear_chat"):
         _reset_chat()
         st.rerun()
-    if col_human.button("Talk to a Human Specialist", width="stretch"):
-        st.session_state[_SHOW_HANDOFF_KEY] = True
+    if col_quote.button("📝 Get a Quote / Consultation", width="stretch", type="primary",
+                        key="btn_chat_to_quote"):
+        _start_quote_from_chat()
+    if col_human.button("🙋 Talk to a Human Specialist", width="stretch", key="btn_talk_human"):
+        _open_handoff("Customer requested a specialist")
 
-    if flash := st.session_state.pop(_CHAT_FLASH_KEY, None):
-        st.success(flash)
+    if flash := st.session_state.pop(CHAT_FLASH_KEY, None):
+        st.success(flash)  # static text + random reference only
+
+    known = _details().known()
+    if known:
+        with st.expander("🧾 What we've understood so far (used to pre-fill your quote)"):
+            text_fields([(FIELD_LABELS.get(k, k).capitalize(), v) for k, v in known.items()])
 
     st.caption("Try a sample question:")
     sample_prompt: str | None = None
     for col, prompt in zip(st.columns(len(SAMPLE_PROMPTS)), SAMPLE_PROMPTS):
-        if col.button(prompt, width="stretch"):
+        if col.button(prompt, width="stretch", key=f"sample_{SAMPLE_PROMPTS.index(prompt)}"):
             sample_prompt = prompt
 
-    for message in st.session_state[_CHAT_KEY]:
+    for message in st.session_state[CHAT_KEY]:
         with st.chat_message(message["role"]):
-            st.markdown(message["content"])
+            if message["role"] == "user":
+                st.text(message["content"])      # customer text: literal
+            else:
+                st.markdown(message["content"])  # assistant formatting
 
-    typed_prompt = st.chat_input("Ask about services, pricing, onboarding, policies...")
-    user_message = typed_prompt or sample_prompt
-    if user_message and user_message.strip():
-        _handle_user_message(user_message.strip())
+    typed = st.chat_input("Ask about services, pricing, onboarding, policies...",
+                          max_chars=MAX_CHAT_MESSAGE)
+    user_message = (typed or sample_prompt or "").strip()
+    if user_message:
+        _handle_user_message(user_message[:MAX_CHAT_MESSAGE])
 
-    if st.session_state[_SHOW_HANDOFF_KEY]:
+    if st.session_state[SHOW_HANDOFF_KEY]:
         _render_handoff_form()
 
     with st.expander("📚 View Company Knowledge Base"):
         try:
-            kb_text = load_knowledge_base()
+            st.markdown(load_knowledge_base())  # trusted, company-authored content
         except (FileNotFoundError, OSError) as exc:
             st.error(str(exc))
+
+
+# --------------------------------------------------------------------------------------------
+# View: Get a Quote / Consultation
+# --------------------------------------------------------------------------------------------
+
+_SPECIALIST_TEXT = {
+    EMAIL_SENT: "✅ Our specialist team has been notified by email.",
+    EMAIL_SKIPPED: "⏭️ Email alerts are not enabled on this deployment. Your request is in our "
+                   "specialist team's queue.",
+    EMAIL_NOT_RESENT: "ℹ️ We already had this request, so no new alert was sent.",
+}
+_CONFIRMATION_TEXT = {
+    EMAIL_SENT: "✅ A confirmation email has been sent to you.",
+    EMAIL_SKIPPED: "⏭️ Confirmation emails are not enabled on this deployment. Please keep your "
+                   "reference.",
+    EMAIL_NOT_RESENT: "ℹ️ No new confirmation was sent for this repeated submission.",
+}
+
+
+def _render_lead_result(submission: dict) -> None:
+    """Customer-facing confirmation — no tiers, scores or breakdowns; user text shown literally."""
+    result: AutomationResult = submission["result"]
+    with st.container(border=True):
+        if result.duplicate:
+            st.subheader("ℹ️ We already received this request")
+            st.write("An identical request was submitted moments ago, so we kept the original "
+                     "instead of creating a duplicate.")
         else:
-            st.caption(f"Loaded {len(kb_text):,} characters from `{Config.KB_PATH.name}`.")
-            st.markdown(kb_text)
+            st.subheader("✅ Thank you! Your request has been received.")
+        text_fields([("Reference", result.reference_code), ("Service", submission["service"]),
+                     ("Target timeline", submission["timeline"] or NOT_SPECIFIED)])
+        st.markdown("**What happens next**")
+        st.markdown("\n".join([
+            "- ✅ **Request logged** under your reference",
+            "- **Specialist alert:** " + _SPECIALIST_TEXT.get(
+                result.owner_email_status,
+                "⚠️ The email alert could not be sent, but your request is safely in our queue."),
+            "- **Confirmation email:** " + _CONFIRMATION_TEXT.get(
+                result.customer_email_status,
+                "⚠️ We couldn't send your confirmation email. Please keep your reference."),
+        ]))
+        st.info("A NexiaFlow specialist will reply within **24 hours on business days** "
+                "(Monday–Friday, 9:00 AM – 6:00 PM IST). Please quote your reference in any "
+                "correspondence.")
 
-
-# --------------------------------------------------------------------------------------------
-# View: Get a Quote / Consultation (Phase 3 placeholder)
-# --------------------------------------------------------------------------------------------
 
 def render_quote_view() -> None:
-    """Placeholder for the lead capture and qualification workflow."""
+    """Lead form (optionally pre-filled from chat). Submitting runs the lead automation."""
     st.header("📝 Get a Quote / Consultation")
-    st.info(
-        "**Phase 3 placeholder.** Smart Lead Capture, AI Lead Qualification (Hot / Warm / "
-        "Cold) and the Automated Follow-Up email workflow will be connected in Phase 3."
-    )
+    st.write("Tell us about your project. We'll prioritise your request and a NexiaFlow "
+             "specialist will follow up within 24 hours on business days.")
+    from_chat = bool(st.session_state.get(QUOTE_FROM_CHAT_KEY))
+    _prepare_form_state(QUOTE_FIELDS, QUOTE_PREFILL_KEY, QUOTE_RESET_KEY, QUOTE_SAVED_KEY)
+    if from_chat:
+        st.info("We've pre-filled what you told our assistant. Please review and complete the "
+                "details — nothing is sent until you press **Submit Request**.")
 
+    with st.form("lead_capture_form"):
+        left, right = st.columns(2)
+        left.text_input("Full Name *", key="q_name", max_chars=MAX_NAME)
+        right.text_input("Work Email *", key="q_email", max_chars=MAX_EMAIL)
+        left.text_input("Company / Organization", key="q_company", max_chars=MAX_COMPANY)
+        right.text_input("Phone / WhatsApp Number", key="q_phone", max_chars=MAX_PHONE)
+        left.selectbox("Service of Interest *", SERVICE_CHOICES, key="q_service")
+        right.selectbox("Estimated Budget Range", BUDGET_CHOICES, key="q_budget")
+        left.selectbox("Target Implementation Timeline", TIMELINE_CHOICES, key="q_timeline")
+        st.text_area("Project Requirements & Goals *", key="q_requirements", height=140,
+                     max_chars=MAX_REQUIREMENTS,
+                     placeholder="e.g. We receive ~1,000 support emails a month and want a chatbot "
+                                 "that answers order questions and syncs leads to HubSpot.")
+        submitted = st.form_submit_button("Submit Request", type="primary")
 
-# --------------------------------------------------------------------------------------------
-# View: Admin Dashboard
-# --------------------------------------------------------------------------------------------
-
-def _render_login() -> None:
-    """Render the admin password form and authenticate against `Config.ADMIN_PASSWORD`."""
-    st.write("Please log in to view leads, activity and handoff requests.")
-    with st.form("admin_login"):
-        password = st.text_input("Admin password", type="password")
-        submitted = st.form_submit_button("Log in")
-
+    # Mirror committed values so they survive navigating to the chat and back.
+    st.session_state[QUOTE_SAVED_KEY] = {k: st.session_state.get(k, d) for k, d in QUOTE_FIELDS.items()}
     if submitted:
-        # Constant-time comparison avoids leaking information through response timing.
-        if hmac.compare_digest(password.encode(), Config.ADMIN_PASSWORD.encode()):
-            st.session_state[_AUTH_KEY] = True
-            st.rerun()
-        else:
-            st.error("Incorrect password.")
+        _submit_quote(from_chat)
+    if submission := st.session_state.get(LAST_LEAD_KEY):
+        _render_lead_result(submission)
 
 
-def _render_kpis(leads: list[dict], handoffs: list[dict]) -> None:
-    """Render the top-row KPI metrics."""
-    scores = [lead["lead_score"] for lead in leads]
-    cols = st.columns(5)
-    cols[0].metric("Total Leads", len(leads))
-    cols[1].metric("🔥 Hot Leads", scores.count("Hot"))
-    cols[2].metric("🌤️ Warm Leads", scores.count("Warm"))
-    cols[3].metric("❄️ Cold Leads", scores.count("Cold"))
-    cols[4].metric("Pending Handoffs", sum(1 for h in handoffs if h["status"] == "Pending"))
-
-
-def _render_status_updater(leads: list[dict]) -> None:
-    """Render a form to change a lead's status, logging the change as an activity."""
-    leads_by_id = {lead["id"]: lead for lead in leads}
-
-    with st.form("update_lead_status"):
-        col_lead, col_status, col_button = st.columns([3, 2, 1], vertical_alignment="bottom")
-        lead_id = col_lead.selectbox(
-            "Lead",
-            options=list(leads_by_id),
-            format_func=lambda i: f"#{i} — {leads_by_id[i]['name']} "
-                                  f"({leads_by_id[i]['lead_score']}, {leads_by_id[i]['status']})",
-        )
-        new_status = col_status.selectbox("New status", options=db.LEAD_STATUSES)
-        submitted = col_button.form_submit_button("Update status")
-
-    if not submitted:
+def _submit_quote(from_chat: bool) -> None:
+    """Validate and process the quote form; show truthful feedback."""
+    if st.session_state.get(SUBMISSIONS_KEY, 0) >= MAX_SUBMISSIONS_PER_SESSION:
+        st.error("You've reached the maximum number of requests for this session. Please "
+                 "contact support@nexiaflow.example.com.")
         return
-
-    old_status = leads_by_id[lead_id]["status"]
-    if new_status == old_status:
-        st.warning(f"Lead #{lead_id} is already '{old_status}'.")
-        return
-
-    try:
-        if not db.update_lead_status(lead_id, new_status):
-            st.error(f"Lead #{lead_id} no longer exists.")
+    s = st.session_state
+    context = summary = ""
+    if from_chat:
+        summary = _summary()
+        context = build_context_json(s.get(CHAT_KEY, []), _details(), summary, "chat_to_quote")
+    with st.spinner("Submitting your request..."):
+        try:
+            result = process_new_lead(
+                name=s.q_name, email=s.q_email, company=s.q_company, phone=s.q_phone,
+                service_interest=s.q_service, budget_range=s.q_budget, timeline=s.q_timeline,
+                requirement_details=s.q_requirements, conversation_context=context,
+                conversation_summary=summary, source="chat" if from_chat else "form")
+        except LeadValidationError as exc:
+            for message in exc.messages:
+                st.error(message)
             return
-        db.log_activity(
-            event_type="Status Changed",
-            description=f"Lead #{lead_id} status changed from '{old_status}' to '{new_status}'.",
-            lead_id=lead_id,
-        )
-    except Exception as exc:
-        st.error(f"Could not update lead status: {exc}")
-        return
-
-    # Show the confirmation after the rerun that refreshes the tables.
-    st.session_state[_FLASH_KEY] = f"Lead #{lead_id} updated: '{old_status}' → '{new_status}'."
-    st.rerun()
-
-
-def _render_handoff_updater(handoffs: list[dict]) -> None:
-    """Render a form to change a handoff request's status, logging the change."""
-    handoffs_by_id = {h["id"]: h for h in handoffs}
-
-    with st.form("update_handoff_status"):
-        col_req, col_status, col_button = st.columns([3, 2, 1], vertical_alignment="bottom")
-        handoff_id = col_req.selectbox(
-            "Handoff request",
-            options=list(handoffs_by_id),
-            format_func=lambda i: f"#{i} — {handoffs_by_id[i]['user_name']} "
-                                  f"({handoffs_by_id[i]['status']})",
-        )
-        new_status = col_status.selectbox("New status", options=db.HANDOFF_STATUSES)
-        submitted = col_button.form_submit_button("Update handoff")
-
-    if not submitted:
-        return
-
-    old_status = handoffs_by_id[handoff_id]["status"]
-    if new_status == old_status:
-        st.warning(f"Handoff #{handoff_id} is already '{old_status}'.")
-        return
-
-    try:
-        if not db.update_handoff_status(handoff_id, new_status):
-            st.error(f"Handoff #{handoff_id} no longer exists.")
+        except sqlite3.Error:
+            st.error("Sorry, we couldn't save your request — nothing was stored. Please try again.")
             return
-        db.log_activity(
-            event_type="Handoff Status Changed",
-            description=f"Handoff #{handoff_id} status changed from '{old_status}' to '{new_status}'.",
-        )
-    except Exception as exc:
-        st.error(f"Could not update handoff status: {exc}")
-        return
-
-    st.session_state[_FLASH_KEY] = (
-        f"Handoff #{handoff_id} updated: '{old_status}' → '{new_status}'."
-    )
+    s[SUBMISSIONS_KEY] = s.get(SUBMISSIONS_KEY, 0) + (0 if result.duplicate else 1)
+    s[LAST_LEAD_KEY] = {"result": result, "service": s.q_service,
+                        "timeline": "" if s.q_timeline == NOT_SPECIFIED else s.q_timeline}
+    s[LAST_LEAD_ID_KEY] = result.lead_id
+    s[QUOTE_RESET_KEY] = True          # clear the form on the next run
+    s.pop(QUOTE_FROM_CHAT_KEY, None)
     st.rerun()
-
-
-def render_admin_view() -> None:
-    """Password-protected dashboard of leads, activity timeline and handoff queue."""
-    st.header("📊 Admin Dashboard")
-
-    if not st.session_state.get(_AUTH_KEY):
-        _render_login()
-        return
-
-    if st.sidebar.button("Logout"):
-        st.session_state[_AUTH_KEY] = False
-        st.rerun()
-
-    if flash := st.session_state.pop(_FLASH_KEY, None):
-        st.success(flash)
-
-    try:
-        leads = db.get_all_leads()
-        activities = db.get_recent_activities(limit=20)
-        handoffs = db.get_all_handoff_requests()
-    except Exception as exc:
-        st.error(f"Could not load dashboard data: {exc}")
-        return
-
-    _render_kpis(leads, handoffs)
-    st.divider()
-
-    st.subheader("1. Captured Leads")
-    if leads:
-        st.dataframe(leads, width="stretch", hide_index=True)
-        _render_status_updater(leads)
-    else:
-        st.caption("No leads captured yet.")
-
-    st.subheader("2. Recent Automation & Activity Timeline")
-    if activities:
-        st.dataframe(activities, width="stretch", hide_index=True)
-    else:
-        st.caption("No activity recorded yet.")
-
-    st.subheader("3. Human Handoff Queue")
-    if handoffs:
-        st.dataframe(handoffs, width="stretch", hide_index=True)
-        _render_handoff_updater(handoffs)
-    else:
-        st.caption("No handoff requests yet.")
 
 
 # --------------------------------------------------------------------------------------------
@@ -441,25 +502,17 @@ def render_admin_view() -> None:
 
 def main() -> None:
     """Configure the page, initialise storage, and route to the selected view."""
-    st.set_page_config(
-        page_title="Business Growth Copilot | NexiaFlow Solutions",
-        page_icon="🚀",
-        layout="wide",
-    )
-
-    st.sidebar.title("🚀 NexiaFlow Solutions")
-    st.sidebar.caption("Business Growth Copilot")
-    view = st.sidebar.radio("Navigation", VIEWS)
+    st.set_page_config(page_title="NexiaFlow AI | Revenue Intelligence Platform",
+                       page_icon="🚀", layout="wide")
+    apply_pending_navigation()
+    st.sidebar.title("🚀 NexiaFlow AI")
+    st.sidebar.caption("AI Revenue Intelligence Platform · NexiaFlow Solutions")
+    view = st.sidebar.radio("Navigation", VIEWS, key=NAV_KEY)
 
     if not initialise_app():
         return
-
-    renderers = {
-        VIEW_ASSISTANT: render_assistant_view,
-        VIEW_QUOTE: render_quote_view,
-        VIEW_ADMIN: render_admin_view,
-    }
-    renderers[view]()
+    {VIEW_ASSISTANT: render_assistant_view, VIEW_QUOTE: render_quote_view,
+     VIEW_ADMIN: admin_view.render_admin_view}[view]()
 
 
 if __name__ == "__main__":
