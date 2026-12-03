@@ -467,6 +467,24 @@ _SHELL_CSS = """
   [data-testid="stChatMessageContent"][aria-label="Chat message from user"] { max-width: 85%; }
   [data-testid="stBottomBlockContainer"] { padding: 0.5rem 1rem 1rem; }
 }
+
+/* ---------- Sidebar footer: developer portfolio link (all views) ----------
+   Scoped to the keyed container nf_portfolio; the link button renders as an anchor. */
+[data-testid="stSidebar"] .st-key-nf_portfolio {
+  margin-top: 1.5rem; padding-top: 1rem; border-top: 1px solid var(--nf-border); gap: 0.5rem; }
+.nf-portfolio-label { margin: 0; font: 600 0.7rem/1.2 var(--nf-font-sans);
+  color: var(--nf-secondary); text-transform: uppercase; letter-spacing: 0.1em; }
+[data-testid="stSidebar"] .st-key-nf_portfolio a {
+  min-height: 2.25rem; padding: 0.375rem 0.75rem; background: transparent;
+  border: 1px solid var(--nf-border-control); border-radius: var(--nf-radius);
+  color: var(--nf-text); transition: border-color 120ms ease, background-color 120ms ease; }
+[data-testid="stSidebar"] .st-key-nf_portfolio a p { font-size: 0.86rem; font-weight: 500; }
+[data-testid="stSidebar"] .st-key-nf_portfolio a:hover {
+  border-color: var(--nf-accent); background: var(--nf-raised); }
+[data-testid="stSidebar"] .st-key-nf_portfolio a:hover p,
+[data-testid="stSidebar"] .st-key-nf_portfolio a:hover span { color: var(--nf-accent); }
+[data-testid="stSidebar"] .st-key-nf_portfolio a:focus-visible {
+  outline: 2px solid var(--nf-accent); outline-offset: 2px; }
 """
 SHELL_STYLESHEET = f"<style>{_SHELL_CSS}</style>"
 
@@ -478,6 +496,19 @@ BRAND_HTML = (
     '<div class="nf-brand-tag">Revenue Intelligence</div></div>'
     '</div>'
 )
+
+# Sidebar footer: external developer portfolio (static; opens in a new browser tab).
+PORTFOLIO_URL = "https://antariksh-portfolio-six.vercel.app/"
+PORTFOLIO_BUTTON_LABEL = "Visit My Portfolio"
+PORTFOLIO_LABEL_HTML = '<p class="nf-portfolio-label">Developer Portfolio</p>'
+
+
+def render_portfolio_link() -> None:
+    """Render the portfolio link once, at the bottom of the sidebar (called from `main()`)."""
+    with st.sidebar.container(key="nf_portfolio"):
+        st.html(PORTFOLIO_LABEL_HTML)
+        st.link_button(PORTFOLIO_BUTTON_LABEL, PORTFOLIO_URL, icon=":material/open_in_new:",
+                       icon_position="right", width="stretch")
 
 
 def assistant_hero_html(ai_ready: bool) -> str:

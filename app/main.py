@@ -63,6 +63,7 @@ from app.ui_theme import (  # noqa: E402
     chat_avatar,
     quote_hero_html,
     quote_section_html,
+    render_portfolio_link,
 )
 from app.ui_common import (  # noqa: E402
     NAV_KEY,
@@ -626,10 +627,12 @@ def main() -> None:
     st.sidebar.html(BRAND_HTML)  # static brand block
     view = st.sidebar.radio("Navigation", VIEWS, key=NAV_KEY)
 
-    if not initialise_app():
-        return
-    {VIEW_ASSISTANT: render_assistant_view, VIEW_QUOTE: render_quote_view,
-     VIEW_ADMIN: admin_view.render_admin_view}[view]()
+    if initialise_app():
+        {VIEW_ASSISTANT: render_assistant_view, VIEW_QUOTE: render_quote_view,
+         VIEW_ADMIN: admin_view.render_admin_view}[view]()
+    # Rendered once per run, after the view, so it stays the last sidebar item on every view
+    # (below the admin Logout button too).
+    render_portfolio_link()
 
 
 if __name__ == "__main__":
