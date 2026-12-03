@@ -239,7 +239,7 @@ PostgreSQL) — the module boundary already isolates all SQL.
 
 ## 8. Verification status
 
-* **Automated tests:** 277 offline tests (pytest + Streamlit `AppTest`) with mocked Gemini and
+* **Automated tests:** 489 offline tests (pytest + Streamlit `AppTest`) with mocked Gemini and
   SMTP, temporary databases, blocked real SMTP connections and a guard that fails the run if
   the live database file changes.
 * **Externally verified:** a real Gemini request with the structured response schema

@@ -55,6 +55,15 @@ from app.conversation import (  # noqa: E402
     merge_details,
     missing_fields,
 )
+from app.ui_theme import (  # noqa: E402
+    BRAND_HTML,
+    QUOTE_NEXT_STEPS_HTML,
+    apply_theme,
+    assistant_hero_html,
+    chat_avatar,
+    quote_hero_html,
+    quote_section_html,
+)
 from app.ui_common import (  # noqa: E402
     NAV_KEY,
     VIEW_ADMIN,
@@ -73,6 +82,7 @@ from app.validation import (  # noqa: E402
     MAX_PHONE,
     MAX_QUESTION,
     MAX_REQUIREMENTS,
+    MIN_REQUIREMENTS,
     HandoffSubmission,
     error_messages,
 )
@@ -123,11 +133,24 @@ GREETING = (
     "chatbots, workflow & CRM automation, custom LLM solutions, pricing, onboarding or policies. "
     "When you're ready, I can turn our conversation into a quote request."
 )
+SAMPLES_EXPANDER_LABEL = "Sample questions"
+QUOTE_REQUIRED_HINT = (
+    "Fields marked * are required: your name, a valid work email, the service you're interested "
+    f"in, and a short description of your project (at least {MIN_REQUIREMENTS} characters). "
+    "Company, phone, budget and timeline are optional but help us understand your needs."
+)
+QUOTE_SUBMIT_EXPLANATION = (
+    "When you press **Submit Request**, your details are saved as a request for the NexiaFlow "
+    "team, who use them to review your requirements and follow up with you. Nothing is sent "
+    "before you press it."
+)
 SAMPLE_PROMPTS: tuple[str, ...] = (
     "What services and pricing tiers do you offer?",
     "What is your onboarding process and SLA?",
     "We need a support chatbot for our online store",
 )
+SAMPLE_PROMPT_ICONS: tuple[str, ...] = (  # presentation only, one per sample prompt
+    ":material/sell:", ":material/event_available:", ":material/storefront:")
 
 
 # --------------------------------------------------------------------------------------------
@@ -214,10 +237,10 @@ def _handle_user_message(user_message: str) -> None:
     history = list(messages)
     known = _details()
     messages.append({"role": "user", "content": user_message})
-    with st.chat_message("user"):
+    with st.chat_message("user", avatar=chat_avatar("user")):
         st.text(user_message)
 
-    with st.chat_message("assistant"):
+    with st.chat_message("assistant", avatar=chat_avatar("assistant")):
         with st.spinner("Checking NexiaFlow knowledge base..."):
             try:
                 response = get_assistant().generate_response(
@@ -377,39 +400,50 @@ render_handoff = _make_handoff_renderer()
 def render_assistant_view() -> None:
     """Grounded multi-turn chat with Chat-to-Quote and Human Handoff."""
     _init_chat_state()
-    st.header("🤖 AI Business Assistant")
-    st.write("Ask about NexiaFlow Solutions' services, pricing, onboarding and policies. Answers "
-             "come only from our official knowledge base.")
-    if not Config.gemini_configured():
-        st.warning("The AI assistant is not configured on this deployment (missing Gemini API "
-                   "key). You can still request a quote or talk to a specialist.")
+    ai_ready = Config.gemini_configured()
 
-    col_clear, col_quote, col_human = st.columns(3)
-    if col_clear.button("🧹 Clear Chat", width="stretch", key="btn_clear_chat"):
+    # Workspace header: title + real AI status on the left, the three existing actions on the
+    # right (same widget keys; handlers run below exactly as before).
+    with st.container(key="nf_hero"):
+        intro, actions = st.columns([1.15, 1], vertical_alignment="bottom")
+        with intro:
+            st.html(assistant_hero_html(ai_ready))  # static markup; no customer data
+        with actions, st.container(key="nf_actions", horizontal=True, wrap=True,
+                                   horizontal_alignment="right"):
+            clear_clicked = st.button("Clear chat", key="btn_clear_chat", type="tertiary",
+                                      icon=":material/restart_alt:")
+            human_clicked = st.button("Talk to a specialist", key="btn_talk_human",
+                                      icon=":material/support_agent:")
+            quote_clicked = st.button("Get a quote", key="btn_chat_to_quote", type="primary",
+                                      icon=":material/request_quote:")
+    if clear_clicked:
         _reset_chat()
         st.rerun()
-    if col_quote.button("📝 Get a Quote / Consultation", width="stretch", type="primary",
-                        key="btn_chat_to_quote"):
+    if quote_clicked:
         _start_quote_from_chat()
-    if col_human.button("🙋 Talk to a Human Specialist", width="stretch", key="btn_talk_human"):
+    if human_clicked:
         _open_handoff("Customer requested a specialist")
 
+    if not ai_ready:
+        st.warning("The AI assistant is not configured on this deployment (missing Gemini API "
+                   "key). You can still request a quote or talk to a specialist.")
     if flash := st.session_state.pop(CHAT_FLASH_KEY, None):
         st.success(flash)  # static text + random reference only
 
     known = _details().known()
     if known:
-        with st.expander("🧾 What we've understood so far (used to pre-fill your quote)"):
+        with st.container(key="nf_understood"), st.expander(
+                "What we've understood so far (used to pre-fill your quote)",
+                icon=":material/fact_check:"):
             text_fields([(FIELD_LABELS.get(k, k).capitalize(), v) for k, v in known.items()])
 
-    st.caption("Try a sample question:")
-    sample_prompt: str | None = None
-    for col, prompt in zip(st.columns(len(SAMPLE_PROMPTS)), SAMPLE_PROMPTS):
-        if col.button(prompt, width="stretch", key=f"sample_{SAMPLE_PROMPTS.index(prompt)}"):
-            sample_prompt = prompt
+    # Sample questions keep their place above the conversation, but the slot is filled after
+    # the chat input exists, so a first message (typed or a sample click) collapses them in the
+    # same run. Presentation only: same buttons, keys and handler; Clear Chat shows them again.
+    samples_slot = st.container()
 
     for message in st.session_state[CHAT_KEY]:
-        with st.chat_message(message["role"]):
+        with st.chat_message(message["role"], avatar=chat_avatar(message["role"])):
             if message["role"] == "user":
                 st.text(message["content"])      # customer text: literal
             else:
@@ -417,6 +451,21 @@ def render_assistant_view() -> None:
 
     typed = st.chat_input("Ask about services, pricing, onboarding, policies...",
                           max_chars=MAX_CHAT_MESSAGE)
+    sample_clicked = any(st.session_state.get(f"sample_{i}") for i in range(len(SAMPLE_PROMPTS)))
+    started = len(st.session_state[CHAT_KEY]) > 1 or bool(typed) or sample_clicked
+    sample_prompt: str | None = None
+    with samples_slot, st.container(key="nf_prompts"):
+        if started:
+            samples = st.expander(SAMPLES_EXPANDER_LABEL, icon=":material/lightbulb:")
+        else:
+            st.caption("Try a sample question:")
+            samples = st.container()
+        with samples:
+            for col, prompt, icon in zip(st.columns(len(SAMPLE_PROMPTS)), SAMPLE_PROMPTS,
+                                         SAMPLE_PROMPT_ICONS):
+                if col.button(prompt, width="stretch", icon=icon,
+                              key=f"sample_{SAMPLE_PROMPTS.index(prompt)}"):
+                    sample_prompt = prompt
     user_message = (typed or sample_prompt or "").strip()
     if user_message:
         _handle_user_message(user_message[:MAX_CHAT_MESSAGE])
@@ -424,7 +473,8 @@ def render_assistant_view() -> None:
     if st.session_state[SHOW_HANDOFF_KEY]:
         render_handoff()  # modal dialog; opens automatically when a handoff is triggered
 
-    with st.expander("📚 View Company Knowledge Base"):
+    with st.container(key="nf_knowledge"), st.expander("Company knowledge base",
+                                                       icon=":material/menu_book:"):
         try:
             st.markdown(load_knowledge_base())  # trusted, company-authored content
         except (FileNotFoundError, OSError) as exc:
@@ -452,7 +502,7 @@ _CONFIRMATION_TEXT = {
 def _render_lead_result(submission: dict) -> None:
     """Customer-facing confirmation — no tiers, scores or breakdowns; user text shown literally."""
     result: AutomationResult = submission["result"]
-    with st.container(border=True):
+    with st.container(border=True, key="nf_quote_result"):
         if result.duplicate:
             st.subheader("ℹ️ We already received this request")
             st.write("An identical request was submitted moments ago, so we kept the original "
@@ -478,35 +528,55 @@ def _render_lead_result(submission: dict) -> None:
 
 def render_quote_view() -> None:
     """Lead form (optionally pre-filled from chat). Submitting runs the lead automation."""
-    st.header("📝 Get a Quote / Consultation")
-    st.write("Tell us about your project. We'll prioritise your request and a NexiaFlow "
-             "specialist will follow up within 24 hours on business days.")
+    with st.container(key="nf_quote_hero"):
+        st.html(quote_hero_html())  # static markup; existing response-time wording
     from_chat = bool(st.session_state.get(QUOTE_FROM_CHAT_KEY))
     _prepare_form_state(QUOTE_FIELDS, QUOTE_PREFILL_KEY, QUOTE_RESET_KEY, QUOTE_SAVED_KEY)
+    if submission := st.session_state.get(LAST_LEAD_KEY):
+        _render_lead_result(submission)  # shown above the (cleared) form so it is seen first
     if from_chat:
         st.info(QUOTE_FROM_CHAT_NOTICE)
 
-    with st.form("lead_capture_form"):
-        left, right = st.columns(2)
-        left.text_input("Full Name *", key="q_name", max_chars=MAX_NAME)
-        right.text_input("Work Email *", key="q_email", max_chars=MAX_EMAIL)
-        left.text_input("Company / Organization", key="q_company", max_chars=MAX_COMPANY)
-        right.text_input("Phone / WhatsApp Number", key="q_phone", max_chars=MAX_PHONE)
-        left.selectbox("Service of Interest *", SERVICE_CHOICES, key="q_service")
-        right.selectbox("Estimated Budget Range", BUDGET_CHOICES, key="q_budget")
-        left.selectbox("Target Implementation Timeline", TIMELINE_CHOICES, key="q_timeline")
-        st.text_area("Project Requirements & Goals *", key="q_requirements", height=140,
-                     max_chars=MAX_REQUIREMENTS,
-                     placeholder="e.g. We receive ~1,000 support emails a month and want a chatbot "
-                                 "that answers order questions and syncs leads to HubSpot.")
-        submitted = st.form_submit_button("Submit Request", type="primary")
+    # Presentation only: the same widgets (labels, keys, options, limits) grouped into two
+    # sections inside the same form, with a "what happens next" panel beside it.
+    main_col, side_col = st.columns([1.8, 1], gap="large")
+    with main_col:
+        with st.form("lead_capture_form"):
+            st.caption(QUOTE_REQUIRED_HINT)
+            st.html(quote_section_html("01", "Project requirements",
+                                       "What you need, the timeline you have in mind and your budget."))
+            with st.container(key="nf_service"):
+                st.selectbox("Service of Interest *", SERVICE_CHOICES, key="q_service")
+            st.text_area("Project Requirements & Goals *", key="q_requirements", height=140,
+                         max_chars=MAX_REQUIREMENTS,
+                         placeholder="e.g. We receive ~1,000 support emails a month and want a "
+                                     "chatbot that answers order questions and syncs leads to "
+                                     "HubSpot.")
+            timeline_col, budget_col = st.columns(2, vertical_alignment="bottom")
+            timeline_col.selectbox("Target Implementation Timeline", TIMELINE_CHOICES,
+                                   key="q_timeline")
+            budget_col.selectbox("Estimated Budget Range", BUDGET_CHOICES, key="q_budget")
+            st.html('<div class="nf-divider"></div>')
+            st.html(quote_section_html("02", "Your details",
+                                       "How we can reach you about this request."))
+            left, right = st.columns(2)
+            left.text_input("Full Name *", key="q_name", max_chars=MAX_NAME)
+            right.text_input("Work Email *", key="q_email", max_chars=MAX_EMAIL)
+            left.text_input("Company / Organization", key="q_company", max_chars=MAX_COMPANY)
+            right.text_input("Phone / WhatsApp Number", key="q_phone", max_chars=MAX_PHONE)
+            st.html('<div class="nf-divider"></div>')
+            with st.container(key="nf_submit_note"):
+                st.caption(QUOTE_SUBMIT_EXPLANATION)
+            submitted = st.form_submit_button("Submit Request", type="primary",
+                                              icon=":material/send:")
 
-    # Mirror committed values so they survive navigating to the chat and back.
-    st.session_state[QUOTE_SAVED_KEY] = {k: st.session_state.get(k, d) for k, d in QUOTE_FIELDS.items()}
-    if submitted:
-        _submit_quote(from_chat)
-    if submission := st.session_state.get(LAST_LEAD_KEY):
-        _render_lead_result(submission)
+        # Mirror committed values so they survive navigating to the chat and back.
+        st.session_state[QUOTE_SAVED_KEY] = {k: st.session_state.get(k, d)
+                                             for k, d in QUOTE_FIELDS.items()}
+        if submitted:
+            _submit_quote(from_chat)  # unchanged handler; errors appear under the form
+    with side_col:
+        st.html(QUOTE_NEXT_STEPS_HTML)
 
 
 def _submit_quote(from_chat: bool) -> None:
@@ -551,9 +621,9 @@ def main() -> None:
     """Configure the page, initialise storage, and route to the selected view."""
     st.set_page_config(page_title="NexiaFlow AI | Revenue Intelligence Platform",
                        page_icon="🚀", layout="wide")
+    apply_theme()  # global visual foundation; once per run, before any view renders
     apply_pending_navigation()
-    st.sidebar.title("🚀 NexiaFlow AI")
-    st.sidebar.caption("AI Revenue Intelligence Platform · NexiaFlow Solutions")
+    st.sidebar.html(BRAND_HTML)  # static brand block
     view = st.sidebar.radio("Navigation", VIEWS, key=NAV_KEY)
 
     if not initialise_app():

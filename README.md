@@ -4,7 +4,7 @@ An AI-powered business automation assistant for **NexiaFlow Solutions** (a ficti
 and automation consultancy), built for the Codenixia *AI-Powered Business Automation
 Assistant* assessment.
 
-**Stack:** Python 3.11+ · Streamlit · Google Gemini (`gemini-3.5-flash-lite` by default, via `google-genai`) ·
+**Stack:** Python 3.12 · Streamlit · Google Gemini (`gemini-3.5-flash-lite` by default, via `google-genai`) ·
 SQLite · Pydantic · smtplib · pytest
 
 > Architecture diagrams and design details: **[architecture.md](architecture.md)** ·
@@ -37,6 +37,8 @@ follow-up draft → owner approval → email → admin dashboard**
 | 📄 **Proposal & follow-up drafts** | Gemini (or grounded templates) draft proposals and follow-up emails from the lead and conversation. Drafts mentioning prices not in the knowledge base are rejected. |
 | ✅ **Owner approval** | Follow-ups are never sent automatically: edit → approve → send, and each approved draft can be sent only once. |
 | 📊 **Admin dashboard** | Password-protected KPIs, leads, qualification breakdowns, conversation transcripts, handoff inspector and activity timeline. Customer content is displayed safely as plain text. |
+| 🧭 **Command Center** | Read-only operational overview: KPI cards counted from stored records, a follow-up approval queue (review/approve/send stay in each lead's Follow-up tab), a priority lead shortlist and recent activity. |
+| 🛟 **Revenue Recovery** | Read-only, explainable alerts from fixed deterministic rules (R1–R8), with evidence, limitations and a suggested next step. No AI decisions, no automatic emails, no database writes, and no recovered-revenue claims. |
 
 ## 4. Tech stack and rationale
 
@@ -77,6 +79,11 @@ chat-bot/
 ├── app/
 │   ├── main.py          # Streamlit entry: assistant, chat-to-quote, handoff, quote form
 │   ├── admin_view.py    # Admin dashboard: auth, inspectors, draft/approval workflow
+│   ├── command_center.py # Command Center tab: KPI cards, approval queue, shortlist, activity
+│   ├── recovery_engine.py # pure, deterministic Revenue Recovery rules R1–R8 (no I/O)
+│   ├── recovery_ui.py   # Revenue Recovery tab (read-only alert queue)
+│   ├── business_hours.py # Mon–Fri 09:00–18:00 IST business-hour arithmetic
+│   ├── ui_theme.py      # design tokens and static, scoped stylesheets
 │   ├── ui_common.py     # navigation + safe (literal) rendering helpers
 │   ├── agent.py         # BusinessAssistant: grounded multi-turn Gemini chat + extraction
 │   ├── gemini_support.py # Gemini usage limits (session + daily) and safe API error descriptions
@@ -91,7 +98,7 @@ chat-bot/
 │   ├── database.py      # SQLite schema, migrations, transactions, CRUD, usage counter
 │   └── config.py        # env / st.secrets / .env configuration, admin password policy
 ├── knowledge_base/company_info.md   # authoritative business facts
-├── tests/               # 277 offline pytest tests (logic + Streamlit AppTest UI flows)
+├── tests/               # offline pytest suite (logic + Streamlit AppTest UI flows)
 ├── .streamlit/config.toml
 ├── .env.example  requirements.txt  architecture.md  DEMO.md  README.md
 └── data/                # SQLite database (git-ignored, created automatically)
@@ -99,21 +106,25 @@ chat-bot/
 
 ## 7. Installation and local run
 
-**Prerequisites:** Python 3.11+ and Git.
+**Prerequisites:** Python 3.12 and Git. The application and its test suite have been verified
+with Python 3.12.10; other Python versions (including 3.11) have not been tested.
 
 Windows (PowerShell):
 ```powershell
 git clone <repo-url> chat-bot; cd chat-bot
-python -m venv .venv
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1          # optional; the commands below also work without it
 .\.venv\Scripts\python -m pip install -r requirements.txt
-Copy-Item .env.example .env          # then edit .env
+Copy-Item .env.example .env          # then edit .env (Gemini key, admin password)
 .\.venv\Scripts\python -m streamlit run app/main.py
 ```
+If PowerShell blocks `Activate.ps1`, skip it: calling `.\.venv\Scripts\python` directly uses
+the virtual environment without activation.
 
 macOS / Linux:
 ```bash
 git clone <repo-url> chat-bot && cd chat-bot
-python3 -m venv .venv && source .venv/bin/activate
+python3.12 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env                 # then edit .env
 streamlit run app/main.py
@@ -230,7 +241,7 @@ Leads recorded before scoring v2 are shown exactly as recorded, without a point 
 .\.venv\Scripts\python -m pytest -q
 ```
 
-277 tests, fully offline (Gemini and SMTP are mocked; each test uses a temporary database;
+489 tests at the time of writing, fully offline (Gemini and SMTP are mocked; each test uses a temporary database;
 credentials are blanked, real SMTP connections are blocked, and the run fails if the live
 database file changes). Coverage includes configuration and `.env` precedence, admin password
 policy, schema conversion with the installed SDK, role-tagged history and injection attempts,
@@ -241,20 +252,29 @@ database initialisation (including concurrency), Gemini session/daily usage limi
 API error logging, the follow-up approval state machine and stale-send recovery, email
 failures without credential leaks, slim admin queries and SQL KPIs, and Streamlit UI flows
 (chat, Chat-to-Quote, handoff dialog, quote form, admin login/lockout, inspectors, safe
-rendering, proposal → approval → send).
+rendering, proposal → approval → send), plus the Command Center, approval queue, Revenue
+Recovery rules and UI, editor-state safety, and the redesigned Assistant, Quote and Admin views.
+
+The test runner is pinned in `requirements.txt`, so the single install command above is enough.
 
 **Automated tests vs. external verification.** The tests use mocks and Streamlit `AppTest`.
-Externally, a real Gemini request (structured response) has succeeded, and AI-generated drafts
-have been produced in local use. Not yet verified externally: real SMTP delivery (SMTP is not
-configured), the handoff dialog in a real browser, and price replacement and usage limits
-against real Gemini replies. The application has not been deployed yet.
+Externally, a real Gemini request (structured response) has succeeded, a real chat reply matched
+the knowledge-base prices in local use, and AI-generated drafts have been produced locally.
+Headless-browser QA (Chrome, 390 / 768 / 1440 px) has been run on isolated temporary databases
+with Gemini and SMTP disabled, covering the assistant, the handoff dialog, quote validation and
+confirmation, all admin tabs, the lead inspector and logout. Not yet verified externally: real
+SMTP delivery (SMTP is not configured), multi-turn behaviour, price replacement and usage limits
+against real Gemini replies, and Python versions other than 3.12. The application has not been
+deployed yet.
 
 ## 13. Deployment (Streamlit Community Cloud)
 
 1. Push the repository to GitHub (`.env`, databases and backups are git-ignored).
 2. On [share.streamlit.io](https://share.streamlit.io) create an app: main file `app/main.py`,
-   Python 3.12.
-3. In **Advanced settings → Secrets** add:
+   and select **Python 3.12** in **Advanced settings** (the only version this project has been
+   tested with).
+3. In **Advanced settings → Secrets** add (placeholders shown — use your own values, and a
+   randomly generated admin password of 16+ characters):
    ```toml
    APP_ENV = "production"
    ADMIN_PASSWORD = "a-long-unique-password"
@@ -281,9 +301,13 @@ against real Gemini replies. The application has not been deployed yet.
 
 ## 14. Known limitations
 
-* **SQLite on Streamlit Community Cloud is not durable** — data can be lost on redeploys or
-  container restarts. Fine for a demo; production would move `database.py` to a managed
-  database such as PostgreSQL.
+* **SQLite on Streamlit Community Cloud is not durable.** Streamlit Community Cloud's local
+  SQLite storage is not durable across every redeployment/restart scenario, so leads, handoffs,
+  the activity log and the daily Gemini usage counter can be lost. The current application is
+  suitable for a controlled assessment demo with this limitation disclosed, but it should not be
+  represented as production-grade durable customer storage. There is no automated backup or
+  tested restore procedure. Real customer deployment requires managed persistence (for example
+  PostgreSQL behind `database.py`) and tested backup/restore.
 * External verification is incomplete (automated tests use mocks by design). One real Gemini
   structured-response request has been verified; multi-turn behaviour, price grounding on real
   Gemini replies and the usage limits against the real API still need verification with real

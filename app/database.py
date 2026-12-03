@@ -525,6 +525,157 @@ def get_dashboard_kpis() -> dict[str, int]:
     return {key: int(value) for key, value in (row or {}).items()}
 
 
+def get_command_center_kpis() -> dict[str, int]:
+    """Command Center counts computed in SQL (one aggregate query, no lead rows loaded).
+
+    Every value is a plain count of stored states — nothing is estimated:
+        total_leads, qualified_leads (status 'Qualified'), hot_leads (lead_score 'Hot'),
+        drafts_awaiting_approval (followup_status 'Draft Ready'),
+        failed_sends_awaiting_reapproval (followup_status 'Send Failed'; `approve_followup`
+        must run again before a resend), pending_approvals (the sum of the two — a lead has
+        exactly one followup_status, so nothing is counted twice; proposals have no approval
+        state and are not counted) and open_handoffs (handoff status 'Pending' or 'In Progress').
+    """
+    row = _fetch_one(
+        """
+        SELECT COUNT(*)                                              AS total_leads,
+               COALESCE(SUM(status = 'Qualified'), 0)                AS qualified_leads,
+               COALESCE(SUM(lead_score = 'Hot'), 0)                  AS hot_leads,
+               COALESCE(SUM(followup_status = 'Draft Ready'), 0)     AS drafts_awaiting_approval,
+               COALESCE(SUM(followup_status = 'Send Failed'), 0)     AS failed_sends_awaiting_reapproval,
+               (SELECT COUNT(*) FROM handoff_requests
+                 WHERE status IN ('Pending', 'In Progress'))         AS open_handoffs
+        FROM leads
+        """
+    )
+    kpis = {key: int(value) for key, value in (row or {}).items()}
+    kpis["pending_approvals"] = (kpis.get("drafts_awaiting_approval", 0)
+                                 + kpis.get("failed_sends_awaiting_reapproval", 0))
+    return kpis
+
+
+# Columns for the Command Center shortlist (no contact details, transcripts or drafts).
+PRIORITY_LEAD_COLUMNS: tuple[str, ...] = (
+    "id", "reference_code", "created_at", "name", "service_interest", "lead_score",
+    "score_total", "status",
+)
+
+
+def get_priority_leads(limit: int = 5) -> list[dict]:
+    """Up to `limit` open Hot/Warm leads: Hot first, then Warm; within a tier by recorded
+    score (unscored legacy leads last), then newest first. 'Closed' leads are excluded."""
+    return _fetch_all(
+        f"""
+        SELECT {', '.join(PRIORITY_LEAD_COLUMNS)} FROM leads
+        WHERE lead_score IN ('Hot', 'Warm') AND status != 'Closed'
+        ORDER BY CASE lead_score WHEN 'Hot' THEN 0 ELSE 1 END,
+                 score_total IS NULL, score_total DESC, created_at DESC, id DESC
+        LIMIT ?
+        """,
+        (limit,),
+    )
+
+
+# Revenue Recovery inputs ------------------------------------------------------------------
+
+# Values treated as "not provided" for company / budget / timeline (case-insensitive).
+_MISSING_VALUE_PLACEHOLDERS = frozenset({"", "not specified", "n/a", "na", "none", "-", "—"})
+
+# Activity that reflects a business interaction with the lead (used for inactivity). Automated
+# events (Lead Qualified scoring, Email Notification, chat/limit events) are deliberately absent.
+RECOVERY_MEANINGFUL_EVENTS: tuple[str, ...] = (
+    "Lead Captured", "Status Changed", "Proposal Drafted", "Proposal Edited",
+    "Follow-up Drafted", "Follow-up Edited", "Follow-up Approved", "Follow-up Email",
+    "Human Handoff",
+)
+
+# Only ISO-8601-looking timestamps take part in MAX(); anything else is ignored so it cannot
+# win a text comparison against real timestamps (it is reported as unknown downstream).
+_ISO_LIKE = "created_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*'"
+
+
+def _latest(alias: str, condition: str) -> str:
+    return f"MAX(CASE WHEN {condition} AND {_ISO_LIKE} THEN created_at END) AS {alias}"
+
+
+_EVENT_SUMMARY_SQL = f"""
+    SELECT lead_id,
+           {_latest("followup_email_success_at", "event_type = 'Follow-up Email' AND status = 'Success'")},
+           {_latest("followup_email_at", "event_type = 'Follow-up Email'")},
+           {_latest("followup_approved_at", "event_type = 'Follow-up Approved'")},
+           {_latest("followup_drafted_at", "event_type = 'Follow-up Drafted'")},
+           {_latest("followup_edited_at", "event_type = 'Follow-up Edited'")},
+           {_latest("followup_review_resolved_at", "event_type = 'Follow-up Review Resolved'")},
+           {_latest("proposal_drafted_at", "event_type = 'Proposal Drafted'")},
+           {_latest("proposal_edited_at", "event_type = 'Proposal Edited'")},
+           {_latest("status_changed_at", "event_type = 'Status Changed'")},
+           {_latest("last_meaningful_at",
+                    "event_type IN (" + ", ".join("?" * len(RECOVERY_MEANINGFUL_EVENTS)) + ")"
+                    " AND (event_type != 'Follow-up Email' OR status IN ('Success', 'Failed'))")},
+           COUNT(*) AS event_count
+    FROM activity_logs
+    WHERE lead_id IS NOT NULL
+    GROUP BY lead_id
+"""
+
+
+def _is_provided(value: object) -> bool:
+    return isinstance(value, str) and value.strip().lower() not in _MISSING_VALUE_PLACEHOLDERS
+
+
+def get_recovery_inputs() -> dict[str, Any]:
+    """Minimal, read-only inputs for the Revenue Recovery engine (three SELECTs, one connection).
+
+    Returns:
+        {"leads": [...], "events": {lead_id: {...}}, "handoffs": [...]}
+
+        * leads — id, reference_code, status, lead_score, created_at, has_company,
+          has_budget, has_timeline, brief_word_count, has_proposal, followup_status,
+          has_message_id, followup_sending_at. Names, contact details, the brief, proposal
+          and draft texts are never returned (the brief is only word-counted here).
+        * events — per lead, the latest timestamp of each event type the rules need,
+          `last_meaningful_at` (see `RECOVERY_MEANINGFUL_EVENTS`) and `event_count`.
+          Aggregated in SQL; descriptions are never read.
+        * handoffs — open ('Pending' / 'In Progress') handoffs: id, reference_code, lead_id,
+          status, created_at. No names, emails, questions or transcripts.
+    """
+    with closing(_get_connection()) as conn:
+        lead_rows = conn.execute(
+            """
+            SELECT id, reference_code, status, lead_score, created_at, company, budget_range,
+                   timeline, requirement_details, followup_status, followup_sending_at,
+                   trim(COALESCE(proposal_draft, '')) != ''       AS has_proposal,
+                   trim(COALESCE(followup_message_id, '')) != ''  AS has_message_id
+            FROM leads ORDER BY id
+            """
+        ).fetchall()
+        event_rows = conn.execute(_EVENT_SUMMARY_SQL, RECOVERY_MEANINGFUL_EVENTS).fetchall()
+        handoff_rows = conn.execute(
+            "SELECT id, reference_code, lead_id, status, created_at FROM handoff_requests "
+            "WHERE status IN ('Pending', 'In Progress') ORDER BY id"
+        ).fetchall()
+
+    leads = [{
+        "id": row["id"],
+        "reference_code": row["reference_code"] or "",
+        "status": row["status"],
+        "lead_score": row["lead_score"],
+        "created_at": row["created_at"],
+        "has_company": _is_provided(row["company"]),
+        "has_budget": _is_provided(row["budget_range"]),
+        "has_timeline": _is_provided(row["timeline"]),
+        "brief_word_count": len((row["requirement_details"] or "").split()),
+        "has_proposal": bool(row["has_proposal"]),
+        "followup_status": row["followup_status"] or "Not Generated",
+        "has_message_id": bool(row["has_message_id"]),
+        "followup_sending_at": row["followup_sending_at"] or "",
+    } for row in lead_rows]
+    events = {row["lead_id"]: {k: row[k] for k in row.keys() if k != "lead_id"}
+              for row in event_rows}
+    handoffs = [dict(row) for row in handoff_rows]
+    return {"leads": leads, "events": events, "handoffs": handoffs}
+
+
 def get_lead(lead_id: int) -> dict | None:
     """One lead by id, or None."""
     return _fetch_one("SELECT * FROM leads WHERE id = ?", (lead_id,))

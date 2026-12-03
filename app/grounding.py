@@ -11,7 +11,9 @@ separately, because the knowledge base publishes no discounts.
 `qualify_unsupported_prices()` (chat replies) REPLACES each sentence — or, in a sentence that
 also states a valid KB price, each clause — that makes an unsupported price or discount claim
 with a neutral "please confirm with the NexiaFlow team" message, so customers never see an
-unsupported amount. Everything else is returned verbatim.
+unsupported amount. Everything else is returned verbatim. A difference or saving worked out from
+published prices is not a published figure either: it is removed the same way, but replaced by
+a note that says so (instead of the generic price message), keeping the sentence grammatical.
 """
 
 from __future__ import annotations
@@ -43,6 +45,16 @@ PRICE_CONFIRMATION_SENTENCE = (
 DISCOUNT_CONFIRMATION_SENTENCE = (
     "Any discount or special pricing must be confirmed by the NexiaFlow team."
 )
+# Derived amounts (a difference or saving worked out from published prices) are not published
+# figures, so they are removed like any unsupported amount — but the published prices around
+# them stay, and the replacement explains why instead of casting doubt on those prices.
+DERIVED_AMOUNT_CLAUSE = (
+    "the difference is not a published figure, so please confirm it with the NexiaFlow team"
+)
+DERIVED_AMOUNT_SENTENCE = (
+    "Price differences are not published figures, so please confirm any difference with the "
+    "NexiaFlow team."
+)
 # Backward-compatible names (previously appended notes; now the replacement sentences).
 PRICE_CONFIRMATION_NOTE = PRICE_CONFIRMATION_SENTENCE
 DISCOUNT_CONFIRMATION_NOTE = DISCOUNT_CONFIRMATION_SENTENCE
@@ -55,6 +67,15 @@ _SENTENCE_BOUNDARY = re.compile(
 _CLAUSE_BOUNDARY = re.compile(r"(?<=[,;:])\s+|\s+[—–]\s+|\s+-\s+")
 # Markdown line prefix kept as-is: bullets, numbered items, headings, quotes.
 _LINE_PREFIX = re.compile(r"^(\s*(?:[-*+]\s+|\d+[.)]\s+|#{1,6}\s+|>\s*)?)")
+# Wording that marks an amount as derived from other prices (difference / saving / comparison).
+_DERIVED = re.compile(
+    r"\b(?:difference|differs?|savings?|save[sd]?|saving|cheaper|costlier|"
+    r"(?:more|less)\s+expensive|(?:more|less|higher|lower)\s+than)\b", re.IGNORECASE)
+# A kept clause that only introduces a comparison ("Compared to the Growth tier (₹60,000)") and
+# needs a main clause to stay a sentence.
+_COMPARISON_LEAD = re.compile(
+    r"^\s*(?:compared\s+(?:to|with)|in\s+comparison\s+(?:to|with)|relative\s+to|versus|vs\.?)\b",
+    re.IGNORECASE)
 
 
 def _currency(marker: str) -> str:
@@ -126,12 +147,23 @@ def _finish(fragment: str, ending: str) -> str:
 def _ground_sentence(sentence: str, check: _Checker) -> list[str]:
     """Return the sentence(s) that replace one sentence containing an unsupported claim."""
     ending = sentence.rstrip()[-1:] if sentence.rstrip()[-1:] in ".!?" else "."
+    clauses = [c for c in _CLAUSE_BOUNDARY.split(sentence) if c.strip()]
     kept: list[str] = []
     if check.has_valid_price(sentence):
         # Mixed sentence: keep the clauses with supported prices / no claims, drop the rest.
-        kept = [c for c in _CLAUSE_BOUNDARY.split(sentence) if c.strip() and not check.is_bad(c)]
+        kept = [c for c in clauses if not check.is_bad(c)]
+    replacements = check.replacements(sentence)
+    # Every unsupported amount is a derived one (difference / saving): explain that instead of
+    # the generic "confirm the price" message, and keep the remaining wording a full sentence.
+    if check.bad_price(sentence) and all(not check.bad_price(c) or _DERIVED.search(c)
+                                         for c in clauses):
+        replacements.remove(PRICE_CONFIRMATION_SENTENCE)
+        text = _finish(" ".join(kept), "") if kept else ""
+        if text and _COMPARISON_LEAD.match(text) and text[-1:] not in ".!?":
+            return [f"{text}, {DERIVED_AMOUNT_CLAUSE}{ending}"] + replacements
+        return ([_finish(text, ending)] if text else []) + [DERIVED_AMOUNT_SENTENCE] + replacements
     result = [_finish(" ".join(kept), ending)] if kept else []
-    return result + check.replacements(sentence)
+    return result + replacements
 
 
 def qualify_unsupported_prices(reply: str, knowledge_base: str) -> str:
@@ -164,7 +196,8 @@ def qualify_unsupported_prices(reply: str, knowledge_base: str) -> str:
                 sentences.append(sentence)
                 continue
             for piece in _ground_sentence(sentence, check):
-                is_neutral = piece in (PRICE_CONFIRMATION_SENTENCE, DISCOUNT_CONFIRMATION_SENTENCE)
+                is_neutral = piece in (PRICE_CONFIRMATION_SENTENCE, DISCOUNT_CONFIRMATION_SENTENCE,
+                                       DERIVED_AMOUNT_SENTENCE)
                 if is_neutral and piece in emitted:
                     continue                      # say each neutral message only once
                 if is_neutral:

@@ -25,8 +25,10 @@ from app.automation import (
     resolve_followup_review,
     send_followup_email,
 )
+from app.command_center import render_command_center
 from app.config import Config, admin_password_problem
 from app.conversation import parse_context
+from app.recovery_ui import render_revenue_recovery
 from app.revenue_ai import FOLLOWUP_SCENARIOS, RevenueAI
 from app.scorer import (
     HOT_THRESHOLD,
@@ -36,6 +38,12 @@ from app.scorer import (
     LeadScorer,
 )
 from app.ui_common import text_field, text_fields, transcript
+from app.ui_theme import (
+    KPI_STRIP_LABEL_HTML,
+    admin_hero_html,
+    handoff_summary_html,
+    lead_summary_html,
+)
 
 AUTH_KEY = "admin_authenticated"
 FAILED_KEY = "admin_failed_attempts"
@@ -50,6 +58,46 @@ _TIER_ICON = {"Hot": "🔥", "Warm": "🌤️", "Cold": "❄️"}
 _LEAD_COLUMNS = ("reference_code", "created_at", "name", "company", "service_interest",
                  "budget_range", "timeline", "lead_score", "score_total", "status",
                  "followup_status", "source")
+# Presentation only: labels, widths and formats for the Leads table. The underlying rows,
+# values, column names and order (`get_lead_list()`, newest first) are not changed.
+_HANDOFF_COLUMN_CONFIG = {
+    "reference_code": st.column_config.TextColumn("Reference"),
+    "created_at": st.column_config.DatetimeColumn("Requested (UTC)", format="D MMM YYYY, HH:mm",
+                                                  timezone="UTC"),
+    "user_name": st.column_config.TextColumn("Name"),
+    "user_email": st.column_config.TextColumn("Email"),
+    "reason": st.column_config.TextColumn("Reason", width="medium"),
+    "status": st.column_config.TextColumn("Status"),
+    "lead_id": st.column_config.NumberColumn("Linked lead", format="%d"),
+}
+_ACTIVITY_COLUMN_CONFIG = {
+    "created_at": st.column_config.DatetimeColumn("When (UTC)", format="D MMM YYYY, HH:mm",
+                                                  timezone="UTC"),
+    "event_type": st.column_config.TextColumn("Event"),
+    "status": st.column_config.TextColumn("Result"),
+    "lead_id": st.column_config.NumberColumn("Lead", format="%d"),
+    "description": st.column_config.TextColumn("Details", width="large"),
+}
+# Columns keep automatic (content-fitted) widths; only the longest free-text column (Service)
+# is capped so long values cannot make the table unnecessarily wide.
+_LEAD_COLUMN_CONFIG = {
+    "reference_code": st.column_config.TextColumn("Reference"),
+    "created_at": st.column_config.DatetimeColumn("Captured (UTC)", format="D MMM YYYY, HH:mm",
+                                                  timezone="UTC"),
+    "name": st.column_config.TextColumn("Name"),
+    "company": st.column_config.TextColumn("Company"),
+    "service_interest": st.column_config.TextColumn("Service", width="medium"),
+    "budget_range": st.column_config.TextColumn("Budget"),
+    "timeline": st.column_config.TextColumn("Timeline"),
+    "lead_score": st.column_config.TextColumn("Tier"),
+    "score_total": st.column_config.NumberColumn(
+        "Score /100", format="%d",
+        help="Explainable 100-point qualification score; shown as None for leads recorded "
+             "before scoring v2."),
+    "status": st.column_config.TextColumn("Pipeline"),
+    "followup_status": st.column_config.TextColumn("Follow-up"),
+    "source": st.column_config.TextColumn("Source"),
+}
 
 
 # --------------------------------------------------------------------------------------------
@@ -128,9 +176,16 @@ def _synced_editor(label: str, key: str, stored: str, height: int = 260) -> str:
 
     The editor is refreshed only when the stored value itself changes (e.g. after a new
     generation or a save), never on ordinary reruns.
+
+    It is also re-seeded when the widget's own state is missing. Streamlit deletes a widget's
+    value from session state once the widget is not rendered (e.g. after selecting another
+    lead), while the plain `__source` marker survives; without this check, returning to a lead
+    rendered an EMPTY editor that looked like an unsaved edit (and Save would have overwritten
+    the stored draft). A value the admin deliberately cleared is still in session state, so it
+    is kept and can only be stored by pressing Save.
     """
     source_key = f"{key}__source"
-    if st.session_state.get(source_key) != stored:
+    if st.session_state.get(source_key) != stored or key not in st.session_state:
         st.session_state[key] = stored
         st.session_state[source_key] = stored
     return st.text_area(label, key=key, height=height)
@@ -148,15 +203,40 @@ def _safe_log(event_type: str, description: str, status: str = "Success",
 # Leads
 # --------------------------------------------------------------------------------------------
 
+# Tooltips for the KPI row (definitions match `db.get_dashboard_kpis()`; the Command Center
+# cards explain how their related counts differ).
+KPI_HELP: dict[str, str] = {
+    "Total Leads": ("Every lead stored in the database. The Command Center's 'Total Leads' "
+                    "card shows this same count."),
+    "🔥 Hot Leads": ("Leads whose recorded tier is 'Hot', in any pipeline status. The Command "
+                    "Center's 'Hot Opportunities' card currently counts these same leads."),
+    "🌤️ Warm Leads": "Leads whose recorded tier is 'Warm', in any pipeline status.",
+    "❄️ Cold Leads": "Leads whose recorded tier is 'Cold', in any pipeline status.",
+    "Pending Handoffs": ("Handoff requests with status 'Pending' only (not yet picked up). The "
+                         "Command Center's 'Open Handoffs' also counts 'In Progress' requests."),
+    "Follow-ups to Approve": ("Follow-up drafts with status 'Draft Ready' only. The Command "
+                              "Center's 'Pending Approvals' also counts 'Send Failed' follow-ups, "
+                              "because retrying a failed send needs a fresh approval."),
+}
+
+
 def _render_kpis(kpis: dict[str, int]) -> None:
     """KPI row from `db.get_dashboard_kpis()` (counted in SQL, no lead rows loaded)."""
+    with st.container(key="nf_kpi_strip"):  # presentation wrapper only (Phase 5C)
+        st.html(KPI_STRIP_LABEL_HTML)
+        _render_kpi_columns(kpis)
+
+
+def _render_kpi_columns(kpis: dict[str, int]) -> None:
+    """The six KPI metrics — labels, order, values and tooltips unchanged."""
     cols = st.columns(6)
-    cols[0].metric("Total Leads", kpis["total_leads"])
-    cols[1].metric("🔥 Hot Leads", kpis["hot_leads"])
-    cols[2].metric("🌤️ Warm Leads", kpis["warm_leads"])
-    cols[3].metric("❄️ Cold Leads", kpis["cold_leads"])
-    cols[4].metric("Pending Handoffs", kpis["pending_handoffs"])
-    cols[5].metric("Follow-ups to Approve", kpis["followups_to_approve"])
+    cols[0].metric("Total Leads", kpis["total_leads"], help=KPI_HELP["Total Leads"])
+    cols[1].metric("🔥 Hot Leads", kpis["hot_leads"], help=KPI_HELP["🔥 Hot Leads"])
+    cols[2].metric("🌤️ Warm Leads", kpis["warm_leads"], help=KPI_HELP["🌤️ Warm Leads"])
+    cols[3].metric("❄️ Cold Leads", kpis["cold_leads"], help=KPI_HELP["❄️ Cold Leads"])
+    cols[4].metric("Pending Handoffs", kpis["pending_handoffs"], help=KPI_HELP["Pending Handoffs"])
+    cols[5].metric("Follow-ups to Approve", kpis["followups_to_approve"],
+                   help=KPI_HELP["Follow-ups to Approve"])
 
 
 def _render_qualification(lead: dict) -> None:
@@ -239,6 +319,57 @@ def _render_proposal(lead: dict) -> None:
         _flash("Proposal draft saved.")
 
 
+# Plain-language meaning of every follow-up status (shown persistently in the Follow-up tab).
+FOLLOWUP_STATUS_MEANING: dict[str, str] = {
+    "Not Generated": "No follow-up draft has been created yet.",
+    "Draft Ready": "A draft is waiting for an admin to review and approve.",
+    "Approved": "The draft is approved and waiting to be sent.",
+    "Sending": ("The system is processing the approved send. If it remains here, inspect "
+                "recovery status."),
+    "Approved & Sent": ("The SMTP server accepted the email submission. This does not confirm "
+                        "delivery or that the recipient read it."),
+    "Send Failed": ("The previous send attempt failed. Review the draft and approve again before "
+                    "retrying."),
+    "Needs Review": ("The previous send attempt has an uncertain outcome. Check the recovery "
+                     "workflow before taking further action."),
+}
+REGENERATE_AFTER_SEND_WARNING = (
+    "A follow-up for this lead was already accepted for sending. Generating another draft starts "
+    "a new approval and send cycle, and sending it could email the same customer again. "
+    "Continue only if another follow-up is intentional.")
+
+
+def _followup_disabled_reasons(status: str, dirty: bool, locked: bool) -> dict[str, str | None]:
+    """Why each follow-up control is unavailable (None = available).
+
+    Mirrors — and never replaces — the `disabled=` expressions in `_render_followup`:
+        generate: locked
+        save:     not dirty or locked
+        approve:  dirty or status not in ('Draft Ready', 'Send Failed')
+        send:     dirty or status != 'Approved'
+    """
+    locked_reason = (f"Unavailable while the follow-up is '{status}': a send may be in progress "
+                     "or its outcome is unverified.")
+    save_first = "Save your edits first."
+    approve = []
+    if dirty:
+        approve.append(save_first)
+    if status not in ("Draft Ready", "Send Failed"):
+        approve.append(f"Approval is only available when the status is 'Draft Ready' or "
+                       f"'Send Failed' (now '{status}').")
+    send = []
+    if dirty:
+        send.append(save_first)
+    if status != "Approved":
+        send.append(f"Sending is only available when the status is 'Approved' (now '{status}').")
+    return {
+        "generate": locked_reason if locked else None,
+        "save": locked_reason if locked else ("No unsaved changes to save." if not dirty else None),
+        "approve": " ".join(approve) or None,
+        "send": " ".join(send) or None,
+    }
+
+
 def _render_send_recovery(lead: dict) -> None:
     """Recovery controls for a send whose outcome is unknown. Nothing here ever resends."""
     lead_id = lead["id"]
@@ -259,6 +390,8 @@ def _render_send_recovery(lead: dict) -> None:
                      disabled=not confirm):
             ok, message = recover_stale_followup(lead_id)
             _flash(("✅ " if ok else "⚠️ ") + message)
+        if not confirm:
+            st.caption("Tick the confirmation above to enable 'Mark for manual review'.")
     elif status == "Needs Review":
         st.warning("🔎 Delivery outcome unknown. Search the sender's Sent folder (or the mail "
                    "provider's logs) for the Message-ID below, then record what you found. "
@@ -274,6 +407,8 @@ def _render_send_recovery(lead: dict) -> None:
                      disabled=not confirm):
             ok, message = resolve_followup_review(lead_id, delivered=False)
             _flash(("✅ " if ok else "⚠️ ") + message)
+        if not confirm:
+            st.caption("Tick the mailbox-check confirmation above to enable these buttons.")
 
 
 def _render_followup(lead: dict) -> None:
@@ -281,10 +416,14 @@ def _render_followup(lead: dict) -> None:
     status = lead.get("followup_status") or "Not Generated"
     locked = status in db.FOLLOWUP_LOCKED_STATUSES
     st.markdown(f"**Follow-up status:** `{status}`")
+    if meaning := FOLLOWUP_STATUS_MEANING.get(status):
+        st.caption(meaning)  # persistent explanation (static text)
     _render_send_recovery(lead)
     if not is_smtp_configured():
         st.info("Email delivery is not configured (SMTP settings missing). Drafts and approvals "
                 "work, but nothing can be sent until SMTP is configured.")
+    if status == "Approved & Sent":
+        st.warning(REGENERATE_AFTER_SEND_WARNING)
     cols = st.columns([2, 1])
     scenario = cols[0].selectbox("Scenario", list(FOLLOWUP_SCENARIOS),
                                  format_func=FOLLOWUP_SCENARIOS.get, key=f"scenario_{lead_id}")
@@ -297,6 +436,8 @@ def _render_followup(lead: dict) -> None:
                   lead_id=lead_id)
         _flash("Follow-up draft generated (" + draft.source + "). It is NOT sent until you "
                "approve and send it. " + " ".join(draft.notes))
+    if reason := _followup_disabled_reasons(status, False, locked)["generate"]:
+        cols[1].caption(reason)  # why generating is unavailable
 
     stored = lead.get("followup_draft") or ""
     if not stored:
@@ -314,12 +455,16 @@ def _render_followup(lead: dict) -> None:
                  disabled=dirty or status not in ("Draft Ready", "Send Failed")):
         if db.approve_followup(lead_id):
             _safe_log("Follow-up Approved", "Owner approved the follow-up draft.", lead_id=lead_id)
-            _flash("Follow-up approved. Press 'Send approved email' to deliver it.")
+            _flash("Follow-up approved. Press 'Send approved email' to send it.")
     if c3.button("📤 Send approved email", key=f"send_followup_{lead_id}", type="primary",
                  disabled=dirty or status != "Approved"):
         with st.spinner("Sending..."):
             ok, message = send_followup_email(lead_id)
         _flash(("✅ " if ok else "⚠️ ") + message)
+    reasons = _followup_disabled_reasons(status, dirty, locked)
+    for column, control in ((c1, "save"), (c2, "approve"), (c3, "send")):
+        if reasons[control]:
+            column.caption(reasons[control])  # why this button is unavailable
     if dirty:
         st.caption("You have unsaved edits — save them before approving or sending.")
 
@@ -337,6 +482,10 @@ def _render_lead_inspector(leads: list[dict]) -> None:
     if lead is None:  # removed since the list was loaded; list rows are not full records
         st.warning("This lead is no longer available. Refresh the dashboard.")
         return
+    with st.container(key="nf_lead_summary"):  # identity header (presentation only)
+        st.html(lead_summary_html(lead))         # escaped chips; no customer free text
+        identity = " · ".join(part for part in (lead.get("name"), lead.get("company")) if part)
+        st.text(identity or "—")                 # customer text: literal
     tabs = st.tabs(["Qualification", "Details & conversation", "Proposal", "Follow-up", "Activity"])
     with tabs[0]:
         _render_qualification(lead)
@@ -350,9 +499,10 @@ def _render_lead_inspector(leads: list[dict]) -> None:
         acts = db.get_lead_activities(lead_id)
         if acts:
             st.dataframe(acts, width="stretch", hide_index=True,
-                         column_order=("created_at", "event_type", "status", "description"))
+                         column_order=("created_at", "event_type", "status", "description"),
+                         column_config=_ACTIVITY_COLUMN_CONFIG)
         else:
-            st.caption("No activity for this lead yet.")
+            st.caption("No activity has been logged for this lead yet.")
 
 
 # --------------------------------------------------------------------------------------------
@@ -365,12 +515,14 @@ def _render_handoffs(handoffs: list[dict]) -> None:
         return
     st.dataframe(handoffs, width="stretch", hide_index=True,
                  column_order=("reference_code", "created_at", "user_name", "user_email",
-                               "reason", "status", "lead_id"))
+                               "reason", "status", "lead_id"),
+                 column_config=_HANDOFF_COLUMN_CONFIG)
     by_id = {h["id"]: h for h in handoffs}
     hid = st.selectbox("Inspect handoff", list(by_id), key="inspect_handoff_id",
                        format_func=lambda i: f"{by_id[i].get('reference_code') or '#' + str(i)} — "
                                              f"{by_id[i]['user_name'][:40]} ({by_id[i]['status']})")
     h = by_id[hid]
+    st.html(handoff_summary_html(h))  # escaped status header (presentation only)
     text_fields([("Reference", h.get("reference_code") or f"#{hid}"), ("Name", h["user_name"]),
                  ("Email", h["user_email"]), ("Reason", h.get("reason")),
                  ("Status", h["status"]), ("Created", h["created_at"])])
@@ -410,7 +562,8 @@ def _render_handoffs(handoffs: list[dict]) -> None:
 
 def render_admin_view() -> None:
     """Internal dashboard: KPIs, leads (+inspector & follow-up workflow), handoffs, activity."""
-    st.header("📊 Admin Dashboard")
+    with st.container(key="nf_admin_hero"):
+        st.html(admin_hero_html())  # static markup; no data
     if not _is_authenticated():
         _render_login()
         return
@@ -425,25 +578,40 @@ def render_admin_view() -> None:
         leads = db.get_lead_list()         # table columns only — no transcripts or drafts
         handoffs = db.get_all_handoff_requests()
         activities = db.get_recent_activities(limit=50)
+        cc_kpis = db.get_command_center_kpis()   # counted in SQL
+        priority = db.get_priority_leads(limit=5)
     except sqlite3.Error as exc:
         st.error(f"Could not load dashboard data ({type(exc).__name__}).")
         return
+    try:  # separate: a recovery failure must not hide the rest of the dashboard
+        recovery_inputs, recovery_error = db.get_recovery_inputs(), None
+    except sqlite3.Error as exc:
+        recovery_inputs, recovery_error = None, type(exc).__name__
 
     _render_kpis(kpis)
-    tab_leads, tab_handoffs, tab_activity = st.tabs(["📋 Leads", "🙋 Handoffs", "📜 Activity"])
+    tab_center, tab_recovery, tab_leads, tab_handoffs, tab_activity = st.tabs(
+        ["Command Center", "Revenue Recovery", "📋 Leads", "🙋 Handoffs", "📜 Activity"])
+    with tab_center:
+        references = {lead["id"]: lead.get("reference_code") or f"#{lead['id']}" for lead in leads}
+        render_command_center(cc_kpis, priority, activities, references, leads)
+    with tab_recovery:
+        render_revenue_recovery(recovery_inputs, recovery_error,
+                                smtp_configured=is_smtp_configured())
     with tab_leads:
         if leads:
-            st.dataframe(leads, width="stretch", hide_index=True, column_order=_LEAD_COLUMNS,
-                         column_config={"lead_score": "Tier", "score_total": "Score /100",
-                                        "reference_code": "Reference"})
-            _render_lead_inspector(leads)
+            with st.container(key="nf_leads_table"):
+                st.dataframe(leads, width="stretch", hide_index=True, column_order=_LEAD_COLUMNS,
+                             column_config=_LEAD_COLUMN_CONFIG)
+            with st.container(key="nf_inspector"):
+                _render_lead_inspector(leads)
         else:
             st.caption("No leads captured yet. Leads appear here after a quote request.")
-    with tab_handoffs:
+    with tab_handoffs, st.container(key="nf_handoffs"):
         _render_handoffs(handoffs)
-    with tab_activity:
+    with tab_activity, st.container(key="nf_activity_log"):
         if activities:
             st.dataframe(activities, width="stretch", hide_index=True,
-                         column_order=("created_at", "event_type", "status", "lead_id", "description"))
+                         column_order=("created_at", "event_type", "status", "lead_id", "description"),
+                         column_config=_ACTIVITY_COLUMN_CONFIG)
         else:
-            st.caption("No activity recorded yet.")
+            st.caption("No activity has been logged yet.")

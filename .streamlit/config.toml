@@ -1,5 +1,6 @@
-# Streamlit settings for Business Growth Copilot. Contains NO secrets.
+# Streamlit settings for NexiaFlow AI. Contains NO secrets.
 # Secrets go in `.env` (local) or Streamlit Community Cloud > App settings > Secrets.
+# Design tokens are mirrored in app/ui_theme.py (keep both in sync).
 
 [server]
 headless = true
@@ -8,9 +9,36 @@ headless = true
 gatherUsageStats = false
 
 [theme]
-base = "light"
-primaryColor = "#4F46E5"
-backgroundColor = "#FFFFFF"
-secondaryBackgroundColor = "#F4F5FB"
-textColor = "#1F2937"
-font = "sans serif"
+base = "dark"
+primaryColor = "#C5F477"              # accent — primary actions, focus, selection
+backgroundColor = "#111713"           # background
+secondaryBackgroundColor = "#1B231D"  # surface (inputs, containers)
+textColor = "#F3F5F0"                 # primary text (16.6:1 on background)
+borderColor = "#6B7D70"               # widget outlines: >= 3:1 vs background, surface and raised
+showWidgetBorder = true
+linkColor = "#C5F477"
+codeBackgroundColor = "#232D26"       # raised
+dataframeBorderColor = "#2C382F"      # quiet table grid lines (decorative)
+dataframeHeaderBackgroundColor = "#232D26"
+dataframeHeaderTextColor = "#91A394"  # secondary (5.3:1 on raised)
+baseRadius = "6px"
+buttonRadius = "6px"
+baseFontSize = 15
+metricValueFontSize = "1.85rem"
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap, sans-serif"
+codeFont = "'JetBrains Mono':https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&display=swap, monospace"
+# Semantic colours (alerts, badges). Alert backgrounds are derived by Streamlit (translucent).
+blueColor = "#91A394"                 # info uses the calm secondary tone (no blue accents)
+blueTextColor = "#91A394"             # 4.9:1 on the derived info background
+orangeColor = "#E3B25A"               # warning
+orangeTextColor = "#E3B25A"           # 6.2:1
+yellowColor = "#E3B25A"
+yellowTextColor = "#E3B25A"
+redColor = "#E07A6E"                  # critical
+redTextColor = "#E07A6E"              # 4.6:1
+greenColor = "#7FD8A6"                # success
+greenTextColor = "#7FD8A6"            # 6.8:1
+
+[theme.sidebar]
+backgroundColor = "#1B231D"           # surface
+secondaryBackgroundColor = "#232D26"  # raised (widgets inside the sidebar)
