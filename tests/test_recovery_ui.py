@@ -84,7 +84,8 @@ def test_tab_order_and_existing_tabs_render(mixed) -> None:
     assert not at.exception
     top = [t.label for t in at.tabs if t.label not in
            ("Qualification", "Details & conversation", "Proposal", "Follow-up", "Activity")]
-    assert top == ["Command Center", "Revenue Recovery", "📋 Leads", "🙋 Handoffs", "📜 Activity"]
+    assert top == ["Command Center", "Revenue Recovery", "📋 Leads", "🙋 Handoffs", "📜 Activity",
+                   "Lead Intelligence", "Sales Pipeline", "Sales Analytics"]
     assert list(at.dataframe[0].value.columns) == list(db.LEAD_LIST_COLUMNS)   # Leads table first
     assert list(at.table[0].value.columns)[0] == "Reference"                    # CC shortlist intact
     labels = [m.label for m in at.metric]

@@ -127,5 +127,6 @@ def test_queue_tables_tabs_and_subtabs_intact(mixed) -> None:
     labels = [t.label for t in at.tabs]
     sub = ["Qualification", "Details & conversation", "Proposal", "Follow-up", "Activity"]
     assert [x for x in labels if x not in sub] == ["Command Center", "Revenue Recovery",
-                                                   "📋 Leads", "🙋 Handoffs", "📜 Activity"]
+                                                   "📋 Leads", "🙋 Handoffs", "📜 Activity",
+                                                   "Lead Intelligence", "Sales Pipeline", "Sales Analytics"]
     assert [x for x in labels if x in sub] == sub

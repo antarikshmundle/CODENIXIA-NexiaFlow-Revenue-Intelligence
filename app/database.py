@@ -504,6 +504,32 @@ def get_lead_list() -> list[dict]:
     return _fetch_all(f"SELECT {', '.join(LEAD_LIST_COLUMNS)} FROM leads ORDER BY id DESC")
 
 
+_WS = "char(32, 9, 10, 13)"   # trim set matching Python str.strip() for spaces, tabs, newlines
+
+
+def get_lead_analysis_rows() -> list[dict]:
+    """Read-only rows for Lead Intelligence, the Sales Pipeline and Sales Analytics (newest first).
+
+    Only what scoring and analytics need. Names, email addresses, phone numbers, company names,
+    requirement text, transcripts and drafts are never returned — only derived facts:
+    `has_company`, `has_phone`, `detail_chars` (trimmed length of requirements + summary) and
+    `user_turns` (customer messages in the stored conversation). Full records are loaded one at a
+    time with `get_lead` when an admin explicitly asks for AI insights.
+    """
+    return _fetch_all(f"""
+        SELECT id, reference_code, status, source, created_at, lead_score, score_total,
+               service_interest, budget_range, timeline, followup_status,
+               length(trim(coalesce(company, ''), {_WS})) > 0 AS has_company,
+               length(trim(coalesce(phone, ''), {_WS})) > 0 AS has_phone,
+               length(trim(coalesce(requirement_details, ''), {_WS}))
+                 + length(trim(coalesce(conversation_summary, ''), {_WS})) AS detail_chars,
+               CASE WHEN json_valid(conversation_context) THEN
+                   (SELECT count(*) FROM json_each(conversation_context, '$.transcript') AS m
+                    WHERE json_extract(m.value, '$.role') = 'user')
+               ELSE 0 END AS user_turns
+        FROM leads ORDER BY id DESC""")
+
+
 def get_dashboard_kpis() -> dict[str, int]:
     """Admin KPI counts computed in SQL (one aggregate query, no rows loaded).
 

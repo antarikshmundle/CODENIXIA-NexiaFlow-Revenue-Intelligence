@@ -26,14 +26,18 @@ def _assert_single_portfolio_link_last(at: AppTest) -> None:
     assert list(at.sidebar)[-1].type == "link_button"         # last sidebar item (flattened tree)
 
 
-@pytest.mark.parametrize("view", ["AI Business Assistant", "Get a Quote / Consultation",
-                                  "Admin Dashboard"])
+@pytest.mark.parametrize("view", ["Home", "AI Business Growth Audit", "AI Marketing Strategy Generator",
+                                  "AI Automation Opportunity Finder",
+                                  "AI Business Assistant",
+                                  "Get a Quote / Consultation", "Admin Dashboard"])
 def test_link_on_every_view(isolated_db: Path, view: str) -> None:
     at = AppTest.from_file(MAIN_SCRIPT, default_timeout=60).run()
     at.sidebar.radio[0].set_value(view).run()
     _assert_single_portfolio_link_last(at)
-    assert at.sidebar.radio[0].options == ["AI Business Assistant", "Get a Quote / Consultation",
-                                           "Admin Dashboard"]           # navigation unchanged
+    assert at.sidebar.radio[0].options == ["Home", "AI Business Growth Audit",
+                                           "AI Marketing Strategy Generator",
+                                           "AI Automation Opportunity Finder", "AI Business Assistant",
+                                           "Get a Quote / Consultation", "Admin Dashboard"]
 
 
 def test_link_stays_below_logout_after_admin_login(isolated_db: Path) -> None:

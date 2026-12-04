@@ -113,7 +113,8 @@ def test_tabs_and_inspector_subtabs_unchanged(leads) -> None:
     labels = [t.label for t in _admin().tabs]
     sub = ["Qualification", "Details & conversation", "Proposal", "Follow-up", "Activity"]
     assert [x for x in labels if x not in sub] == ["Command Center", "Revenue Recovery",
-                                                   "📋 Leads", "🙋 Handoffs", "📜 Activity"]
+                                                   "📋 Leads", "🙋 Handoffs", "📜 Activity",
+                                                   "Lead Intelligence", "Sales Pipeline", "Sales Analytics"]
     assert [x for x in labels if x in sub] == sub
 
 

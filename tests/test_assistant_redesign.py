@@ -9,11 +9,11 @@ from streamlit.testing.v1 import AppTest
 
 from app import main as app_main
 from app import ui_theme
-from tests.conftest import MAIN_SCRIPT
+from tests.conftest import MAIN_SCRIPT, start_on_assistant
 
 
 def _app(isolated_db: Path) -> AppTest:
-    return AppTest.from_file(MAIN_SCRIPT, default_timeout=60).run()
+    return start_on_assistant()
 
 
 def test_action_buttons_keep_keys_and_get_clear_roles(isolated_db: Path) -> None:
@@ -42,8 +42,10 @@ def test_actions_behave_exactly_as_before(isolated_db: Path) -> None:
 def test_navigation_widget_unchanged(isolated_db: Path) -> None:
     radio = _app(isolated_db).sidebar.radio[0]
     assert radio.label == "Navigation" and radio.key == "nav_view"
-    assert list(radio.options) == ["AI Business Assistant", "Get a Quote / Consultation",
-                                   "Admin Dashboard"]
+    # Phase 1 adds "Home" first; the original three views keep their labels and order.
+    assert list(radio.options) == ["Home", "AI Business Growth Audit", "AI Marketing Strategy Generator",
+                                   "AI Automation Opportunity Finder", "AI Business Assistant",
+                                   "Get a Quote / Consultation", "Admin Dashboard"]
 
 
 def test_sample_prompts_keep_keys_labels_and_gain_icons(isolated_db: Path) -> None:

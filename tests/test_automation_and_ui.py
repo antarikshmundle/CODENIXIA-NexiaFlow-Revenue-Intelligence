@@ -24,7 +24,7 @@ from app.automation import (
     send_followup_email,
 )
 from app.config import Config
-from tests.conftest import MAIN_SCRIPT
+from tests.conftest import MAIN_SCRIPT, start_on_assistant
 
 HOT_LEAD = dict(
     name="Priya Sharma", email="priya@urbancart.example.com", company="UrbanCart",
@@ -200,7 +200,7 @@ def _fill_quote(at: AppTest, **values: str) -> None:
 
 @pytest.fixture
 def quote_app(isolated_db: Path) -> AppTest:
-    at = AppTest.from_file(MAIN_SCRIPT, default_timeout=60).run()
+    at = start_on_assistant()
     at.sidebar.radio[0].set_value("Get a Quote / Consultation").run()
     return at
 
@@ -212,7 +212,7 @@ VALID_QUOTE = dict(q_name="Rahul Nair", q_email="rahul@fintrack.example.com", q_
 
 
 def test_app_starts_and_greets(isolated_db: Path) -> None:
-    at = AppTest.from_file(MAIN_SCRIPT, default_timeout=60).run()
+    at = start_on_assistant()
     assert not at.exception
     assert "NexiaFlow Solutions" in at.chat_message[0].markdown[0].value
     assert any("not configured" in w.value for w in at.warning)  # honest AI status

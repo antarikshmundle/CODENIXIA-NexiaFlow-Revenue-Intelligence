@@ -9,7 +9,7 @@ from pathlib import Path
 from streamlit.testing.v1 import AppTest
 
 from app import ui_theme
-from tests.conftest import MAIN_SCRIPT, TEST_ADMIN_PASSWORD
+from tests.conftest import MAIN_SCRIPT, TEST_ADMIN_PASSWORD, start_on_assistant
 
 KPI_ROW = ('[data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] > '
            '[data-testid="stVerticalBlock"] > [data-testid="stElementContainer"] > '
@@ -77,13 +77,16 @@ def test_selectors_are_scoped_data_testid_hooks_without_generated_classes() -> N
 
 def test_stylesheet_is_still_static_and_applied_once_per_run(isolated_db: Path) -> None:
     assert ui_theme.STYLESHEET == f"<style>{ui_theme._CSS}</style>"
-    at = AppTest.from_file(MAIN_SCRIPT, default_timeout=60).run()
+    at = start_on_assistant()
     assert not at.exception
     at.sidebar.radio[0].set_value("Admin Dashboard").run()
     at.text_input(key="admin_password_input").input(TEST_ADMIN_PASSWORD)
     next(b for b in at.button if b.label == "Log in").click().run()
     assert not at.exception
-    assert list(at.sidebar.radio[0].options) == ["AI Business Assistant",
+    assert list(at.sidebar.radio[0].options) == ["Home", "AI Business Growth Audit",  # Phases 1–3
+                                                 "AI Marketing Strategy Generator",
+                                                 "AI Automation Opportunity Finder",
+                                                 "AI Business Assistant",
                                                  "Get a Quote / Consultation", "Admin Dashboard"]
     assert [m.label for m in at.metric][:6] == ["Total Leads", "🔥 Hot Leads", "🌤️ Warm Leads",
                                                 "❄️ Cold Leads", "Pending Handoffs",

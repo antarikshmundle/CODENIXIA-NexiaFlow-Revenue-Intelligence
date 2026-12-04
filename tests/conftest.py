@@ -26,6 +26,21 @@ from app.config import Config
 TEST_ADMIN_PASSWORD = "Test-Admin-Pw-2026"
 MAIN_SCRIPT = str(Path(__file__).resolve().parent.parent / "app" / "main.py")
 
+
+def start_on_assistant() -> "AppTest":
+    """Run the app starting on the AI Business Assistant view.
+
+    Since Phase 1 the public Home page is the default view; tests written for the Assistant
+    start there exactly as they did before (the navigation key is preset, no extra rerun).
+    """
+    from streamlit.testing.v1 import AppTest
+
+    from app.ui_common import NAV_KEY, VIEW_ASSISTANT
+
+    at = AppTest.from_file(MAIN_SCRIPT, default_timeout=60)
+    at.session_state[NAV_KEY] = VIEW_ASSISTANT
+    return at.run()
+
 # Safety net: point the app at a throwaway database for the WHOLE session, at import time.
 # Even if a test reverts its monkeypatches (e.g. monkeypatch.undo()), the restored value is
 # this guard file — never the real `data/business_copilot.db`.

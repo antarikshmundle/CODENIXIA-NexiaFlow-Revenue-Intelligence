@@ -12,7 +12,7 @@ from app import database as db
 from app import main
 from app.agent import AssistantResponse, BusinessAssistant
 from app.conversation import LeadDetails, parse_context
-from tests.conftest import MAIN_SCRIPT
+from tests.conftest import MAIN_SCRIPT, start_on_assistant
 
 REQUEST = "Please connect me to a human specialist."
 
@@ -47,7 +47,7 @@ def escalated(isolated_db: Path, monkeypatch: pytest.MonkeyPatch) -> AppTest:
                             reply="A specialist can help with that.", needs_human_handoff=True,
                             escalation_reason="Customer asked for a human", intent="human_request",
                             conversation_summary="Wants a specialist."))
-    at = AppTest.from_file(MAIN_SCRIPT, default_timeout=60).run()
+    at = start_on_assistant()
     at.chat_input[0].set_value(REQUEST).run()
     return at
 
@@ -61,7 +61,7 @@ def test_handoff_opens_automatically_in_a_dialog_with_prefill(escalated: AppTest
 
 
 def test_talk_to_human_button_opens_the_dialog(isolated_db: Path) -> None:
-    at = AppTest.from_file(MAIN_SCRIPT, default_timeout=60).run()
+    at = start_on_assistant()
     assert _dialog_contents(at)[0] is None
     at.button(key="btn_talk_human").click().run()
     assert _dialog_contents(at)[0] == "🙋 Talk to a human specialist"
@@ -128,7 +128,7 @@ def test_chat_prefilled_quote_explains_transcript_storage(isolated_db, monkeypat
                         lambda self, *a, **k: AssistantResponse(
                             reply="Sure!", intent="buying_interest",
                             details=LeadDetails(service_interest="AI Customer Support Chatbots")))
-    at = AppTest.from_file(MAIN_SCRIPT, default_timeout=60).run()
+    at = start_on_assistant()
     at.chat_input[0].set_value("We need a support chatbot").run()
     at.button(key="btn_chat_to_quote").click().run()
     notice = " ".join(i.value for i in at.info)
@@ -137,6 +137,6 @@ def test_chat_prefilled_quote_explains_transcript_storage(isolated_db, monkeypat
 
 
 def test_plain_quote_form_has_no_transcript_notice(isolated_db) -> None:
-    at = AppTest.from_file(MAIN_SCRIPT, default_timeout=60).run()
+    at = start_on_assistant()
     at.sidebar.radio[0].set_value("Get a Quote / Consultation").run()
     assert not any("copy of your chat" in i.value for i in at.info)

@@ -9,11 +9,17 @@ from __future__ import annotations
 
 import streamlit as st
 
-# Navigation
+# Navigation. Home (the public landing page) is first, so it is the default view; the three
+# original views keep their labels, order and keys.
+VIEW_HOME = "Home"
+VIEW_AUDIT = "AI Business Growth Audit"
+VIEW_MARKETING = "AI Marketing Strategy Generator"
+VIEW_AUTOMATION = "AI Automation Opportunity Finder"
 VIEW_ASSISTANT = "AI Business Assistant"
 VIEW_QUOTE = "Get a Quote / Consultation"
 VIEW_ADMIN = "Admin Dashboard"
-VIEWS: tuple[str, ...] = (VIEW_ASSISTANT, VIEW_QUOTE, VIEW_ADMIN)
+VIEWS: tuple[str, ...] = (VIEW_HOME, VIEW_AUDIT, VIEW_MARKETING, VIEW_AUTOMATION, VIEW_ASSISTANT,
+                          VIEW_QUOTE, VIEW_ADMIN)
 NAV_KEY = "nav_view"
 PENDING_NAV_KEY = "_pending_nav"
 

@@ -245,7 +245,8 @@ def test_existing_admin_tabs_and_kpi_row_still_render(isolated_db: Path) -> None
     at = _admin()
     labels = [t.label for t in at.tabs]  # depth-first: inspector tabs sit inside Leads
     assert [x for x in labels if x not in INSPECTOR_TABS] == ["Command Center", "Revenue Recovery",
-                                                              *EXISTING_TABS]
+                                                              *EXISTING_TABS,
+                                                              "Lead Intelligence", "Sales Pipeline", "Sales Analytics"]
     assert [x for x in labels if x in INSPECTOR_TABS] == INSPECTOR_TABS
     metrics = {m.label for m in at.metric}
     assert {"🔥 Hot Leads", "🌤️ Warm Leads", "❄️ Cold Leads", "Pending Handoffs",

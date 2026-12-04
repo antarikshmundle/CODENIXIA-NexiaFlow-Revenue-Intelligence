@@ -14,7 +14,8 @@ from app import database as db
 from app import ui_theme
 from tests.conftest import MAIN_SCRIPT, TEST_ADMIN_PASSWORD
 
-TOP_TABS = ["Command Center", "Revenue Recovery", "📋 Leads", "🙋 Handoffs", "📜 Activity"]
+TOP_TABS = ["Command Center", "Revenue Recovery", "📋 Leads", "🙋 Handoffs", "📜 Activity",
+            "Lead Intelligence", "Sales Pipeline", "Sales Analytics"]
 SUB_TABS = ["Qualification", "Details & conversation", "Proposal", "Follow-up", "Activity"]
 KPI_ROW = ["Total Leads", "🔥 Hot Leads", "🌤️ Warm Leads", "❄️ Cold Leads", "Pending Handoffs",
            "Follow-ups to Approve"]

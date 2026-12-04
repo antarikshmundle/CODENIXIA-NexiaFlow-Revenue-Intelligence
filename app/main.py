@@ -65,10 +65,18 @@ from app.ui_theme import (  # noqa: E402
     quote_section_html,
     render_portfolio_link,
 )
+from app.automation_view import render_automation_view  # noqa: E402
+from app.growth_audit_view import render_growth_audit_view  # noqa: E402
+from app.home_view import render_home_view  # noqa: E402
+from app.marketing_view import render_marketing_view  # noqa: E402
 from app.ui_common import (  # noqa: E402
     NAV_KEY,
     VIEW_ADMIN,
     VIEW_ASSISTANT,
+    VIEW_AUDIT,
+    VIEW_AUTOMATION,
+    VIEW_HOME,
+    VIEW_MARKETING,
     VIEW_QUOTE,
     VIEWS,
     apply_pending_navigation,
@@ -628,7 +636,9 @@ def main() -> None:
     view = st.sidebar.radio("Navigation", VIEWS, key=NAV_KEY)
 
     if initialise_app():
-        {VIEW_ASSISTANT: render_assistant_view, VIEW_QUOTE: render_quote_view,
+        {VIEW_HOME: render_home_view, VIEW_AUDIT: render_growth_audit_view,
+         VIEW_MARKETING: render_marketing_view, VIEW_AUTOMATION: render_automation_view,
+         VIEW_ASSISTANT: render_assistant_view, VIEW_QUOTE: render_quote_view,
          VIEW_ADMIN: admin_view.render_admin_view}[view]()
     # Rendered once per run, after the view, so it stays the last sidebar item on every view
     # (below the admin Logout button too).

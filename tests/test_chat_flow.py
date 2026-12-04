@@ -14,7 +14,7 @@ from streamlit.testing.v1 import AppTest
 from app import database as db
 from app.agent import AssistantResponse, BusinessAssistant
 from app.conversation import LeadDetails, parse_context
-from tests.conftest import MAIN_SCRIPT
+from tests.conftest import MAIN_SCRIPT, start_on_assistant
 
 SCRIPT = [
     AssistantResponse(reply="Hello! How can I help?", intent="greeting"),
@@ -55,7 +55,7 @@ def _chat(at: AppTest, *messages: str) -> AppTest:
 
 @pytest.fixture
 def chat_app(isolated_db: Path, scripted_assistant) -> AppTest:
-    return AppTest.from_file(MAIN_SCRIPT, default_timeout=60).run()
+    return start_on_assistant()
 
 
 def test_multi_turn_details_are_merged_and_passed_back(chat_app: AppTest, scripted_assistant) -> None:
@@ -153,13 +153,13 @@ def test_model_escalation_opens_prefilled_handoff(isolated_db: Path, monkeypatch
                         lambda self, *a, **k: AssistantResponse(
                             reply="A specialist will help with that.", needs_human_handoff=True,
                             escalation_reason="On-premise deployment request"))
-    at = AppTest.from_file(MAIN_SCRIPT, default_timeout=60).run()
+    at = start_on_assistant()
     _chat(at, "Can you deploy on-prem?")
     assert at.text_area(key="h_question").value == "Can you deploy on-prem?"
 
 
 def test_ai_not_configured_does_not_force_handoff(isolated_db: Path) -> None:
-    at = AppTest.from_file(MAIN_SCRIPT, default_timeout=60).run()   # real assistant, no key
+    at = start_on_assistant()   # real assistant, no key
     _chat(at, "Hi")
     assert "not configured" in at.chat_message[-1].markdown[0].value
     assert not any(b.label == "Request a Specialist" for b in at.button)

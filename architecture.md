@@ -1,12 +1,19 @@
-# Architecture — NexiaFlow AI (AI Revenue Intelligence Platform)
+# Architecture — NexiaFlow, AI Business Growth Toolkit
 
-NexiaFlow AI is a single-process **Streamlit** application backed by **SQLite** and the
-**Google Gemini API** (`gemini-3.5-flash-lite` by default; configurable with the optional
-`GEMINI_MODEL` setting). It turns customer conversations into qualified,
-followed-up leads:
+NexiaFlow is a single-process **Streamlit** application backed by **SQLite** and the
+**Google Gemini API** (`gemini-3.5-flash-lite` by default; configurable with `GEMINI_MODEL`).
+It has two layers:
 
-**AI chat → intent & detail extraction → quote / handoff → heuristic qualification →
-proposal draft → follow-up draft → owner approval → email → admin dashboard**
+1. **Assessment core** — a grounded AI assistant that turns conversations into qualified,
+   followed-up leads: *AI chat → detail extraction → quote / handoff → heuristic qualification →
+   proposal draft → follow-up draft → owner approval → email → admin dashboard*.
+2. **Growth toolkit** — three free public tools (Growth Audit, Marketing Strategy Generator,
+   Automation Opportunity Finder) and three admin-only views (Lead Intelligence, Sales Pipeline,
+   Sales Analytics), built on the same configuration, Gemini safeguards and database.
+
+**Design rule:** anything that scores, ranks, prioritises or counts is deterministic code;
+Gemini only writes narrative content, which is validated against the user's data and rejected
+(never repaired) when it breaks a rule. On any AI failure the deterministic result stays visible.
 
 ---
 
@@ -18,8 +25,11 @@ flowchart TD
     Owner(["Business owner / Admin"])
 
     subgraph UI["Streamlit app"]
-        Main["app/main.py<br/>Assistant + Quote views, handoff dialog"]
+        Main["app/main.py<br/>navigation, Assistant + Quote views, handoff dialog"]
+        Home["app/home_view.py<br/>Home landing page (static)"]
+        Tools["growth_audit_view / marketing_view / automation_view<br/>public AI tools"]
         Admin["app/admin_view.py<br/>Admin Dashboard (password-protected)"]
+        AdminTabs["lead_intel_ui / pipeline_ui<br/>Lead Intelligence, Sales Pipeline, Sales Analytics"]
         Common["app/ui_common.py<br/>safe text rendering, navigation"]
     end
 
@@ -33,6 +43,10 @@ flowchart TD
         Scorer["app/scorer.py<br/>100-pt heuristic (v2)"]
         Catalog["app/catalog.py<br/>services, prices, options"]
         Rev["app/revenue_ai.py<br/>proposal and follow-up drafts"]
+        ToolLogic["growth_audit / marketing_strategy / automation_finder<br/>validation + deterministic scores"]
+        ToolAI["audit_report / marketing_report / automation_report<br/>validated Gemini reports"]
+        LeadIntel["lead_intelligence / sales_analytics<br/>deterministic, read-only"]
+        Insights["lead_insights<br/>anonymised Gemini lead insights"]
         DB["app/database.py<br/>SQLite, migrations, transactions"]
         Cfg["app/config.py<br/>env / st.secrets"]
     end
@@ -44,6 +58,19 @@ flowchart TD
 
     Customer --> Main
     Owner --> Admin
+    Main --> Home
+    Main --> Tools
+    Tools --> ToolLogic
+    Tools --> ToolAI
+    Tools -->|"optional consented contact (Growth Audit)"| Auto
+    ToolAI -->|"reserve request first"| GemSup
+    ToolAI -->|"JSON schema"| Gemini
+    Admin --> AdminTabs
+    AdminTabs --> LeadIntel
+    AdminTabs --> Insights
+    AdminTabs -->|"summary rows; one full lead on request; status updates"| DB
+    Insights -->|"reserve request first"| GemSup
+    Insights -->|"anonymised context only"| Gemini
     Main --> Agent
     Main --> Conv
     Main --> Auto
@@ -97,7 +124,15 @@ Owner ──► Admin Dashboard (admin_view.py, fail-closed auth)
                ├─► Proposal draft (Gemini or catalog template, price-grounding guard)
                ├─► Follow-up draft ──► edit ──► APPROVE ──► send once (SMTP)
                │        └─ stale send ──► Needs Review (never resent) ──► admin records outcome
-               └─► Handoff inspector & activity timeline
+               ├─► Handoff inspector & activity timeline
+               ├─► Lead Intelligence (summary rows → deterministic score; anonymised AI insights
+               │     for one lead on request; follow-up draft shown, never sent)
+               ├─► Sales Pipeline (status board; confirmed, validated, logged status changes)
+               └─► Sales Analytics (deterministic counts; revenue/conversion not available)
+Visitor ──► Growth Audit / Marketing Strategy / Automation Finder
+               questionnaire ─► validation ─► deterministic score (Audit, Automation)
+               ─► daily-limit reservation ─► Gemini (JSON schema) ─► content checks
+               ─► report, or deterministic result + honest error (answers kept)
 ```
 
 ## 2. Lead automation sequence
@@ -165,7 +200,13 @@ sequenceDiagram
 | `grounding.py` | The single price parser (₹/Rs/INR/$/USD, k/thousand/lakh/crore, Indian grouping); discount-claim detection; unsupported-price replacement in chat replies | `find_amounts`, `ungrounded_amounts`, `qualify_unsupported_prices` | Ignores numbers without a currency marker; idempotent; unrelated text kept verbatim |
 | `automation.py` | Lead pipeline, owner-approved follow-up sending, stale-send recovery | `process_new_lead`, `send_followup_email`, `recover_stale_followup`, `resolve_followup_review` | Atomic DB write; email/log failures after commit are recorded, never raised; uncertain sends are never resent |
 | `revenue_ai.py` | Proposal and follow-up drafts | `RevenueAI`, `template_proposal`, `template_followup` | Falls back to catalog templates (no key, daily limit reached, error); AI drafts with non-KB prices are rejected |
-| `database.py` | Schema, additive migrations, transactions, CRUD, usage counter, admin list/KPI queries | `init_db`, `ensure_db_initialized`, `seed_demo_data_if_empty`, `create_lead`, `create_handoff`, `approve_followup`, `claim_followup_send`, `mark_stale_followup_for_review`, `reserve_gemini_request`, `get_lead_list`, `get_dashboard_kpis` | Parameterised SQL; BEGIN IMMEDIATE for check-then-write; schema initialised once per process per file; seed check is read-only unless the database is empty |
+| `database.py` | Schema, additive migrations, transactions, CRUD, usage counter, admin list/KPI queries, minimal analysis rows | `init_db`, `ensure_db_initialized`, `seed_demo_data_if_empty`, `create_lead`, `create_handoff`, `approve_followup`, `claim_followup_send`, `mark_stale_followup_for_review`, `reserve_gemini_request`, `get_lead_list`, `get_lead_analysis_rows`, `get_dashboard_kpis` | Parameterised SQL; BEGIN IMMEDIATE for check-then-write; schema initialised once per process per file; seed check is read-only unless the database is empty |
+| `home_view.py` | Public Home landing page (default view): hero, intro, free-tools directory (all four tools available), How It Works, assistant and consultation sections, in-page navigation | `render_home_view` | Static content only: no Gemini calls, no reads or writes |
+| `growth_audit.py` / `audit_report.py` / `growth_audit_view.py` | AI Business Growth Audit: questionnaire validation and deterministic 0–100 Growth Score (4 × 25); Gemini report; optional consented lead capture | `validate_answers`, `score_audit`, `GrowthAuditAI.generate_report`, `render_growth_audit_view` | Score never from the model; report rejected if malformed, if any of the four category observations is missing, or if it mentions money amounts not in the answers; daily limit + 3 per session; leads via `process_new_lead` |
+| `marketing_strategy.py` / `marketing_report.py` / `marketing_view.py` | Marketing Strategy Generator: validation (conditional launch timing), team-capacity channel cap; 12-section Gemini strategy | `validate_answers`, `max_channels`, `MarketingStrategyAI.generate_strategy`, `render_marketing_view` | Rejected if a section is empty, channels exceed the cap, budget % ≠ 100 (±1), the 30-day calendar misses a week, fewer than 7 actions, money beyond the budget band, or guaranteed results; answers kept on failure; 3 per session |
+| `automation_finder.py` / `automation_report.py` / `automation_view.py` | Automation Opportunity Finder: per-process 0–100 scores, High/Medium/Low priority (≥65 / ≥40), human-review flags (never-automate list, approval policy); overall score (6 categories); Gemini opportunity report | `validate_answers`, `assess`, `AutomationFinderAI.generate_report`, `render_automation_view` | Rejected if an opportunity is incomplete, for an unselected process, has a priority different from the code's, drops a required human review, quantifies/guarantees savings, or claims NexiaFlow connected anything. High and Medium processes are mandatory; Low ones may be omitted and stay visible in the deterministic results |
+| `lead_intelligence.py` / `lead_insights.py` / `lead_intel_ui.py` | Admin Lead Intelligence: deterministic 0–100 score (service 15, need clarity 20, budget fit 20, urgency 15, engagement 15, completeness 15; bands High ≥70, Medium ≥45) with positive / negative / unknown factors; anonymised Gemini insights for one lead | `score_lead`, `score_leads`, `filter_leads`, `anonymized_context`, `LeadInsightsAI.generate`, `render_lead_intelligence` | Read-only; works on summary rows (identical score to full records, tested); full record loaded only on *Generate AI insights*; insights rejected on conversion claims, invented contact history, contact details, unconfirmed promises in the draft, or a non-catalog service; cached per session, 5 per session |
+| `sales_analytics.py` / `pipeline_ui.py` | Admin Sales Pipeline (status board, confirmed status change) and Sales Analytics (deterministic counts, filters) | `compute`, `filter_leads`, `change_status`, `render_sales_pipeline`, `render_sales_analytics` | Status change only via validated `update_lead_status` + "Status Changed" log with reference; revenue and conversion reported as not available; database errors shown, never swallowed |
 | `main.py` | Customer views, Chat-to-Quote, handoff dialog | `render_assistant_view`, `render_quote_view`, `_render_handoff_form`, `_make_handoff_renderer` | Truthful messages based on what was stored; `st.dialog` with inline fallback |
 | `admin_view.py` | Admin auth, dashboards, inspectors, draft workflow, send recovery | `render_admin_view`, `_render_send_recovery` | Lockout, idle timeout, literal rendering; slim lead list + SQL KPIs, full lead loaded only in the inspector |
 | `ui_common.py` | Navigation and safe-rendering helpers | `go_to`, `text_fields`, `transcript` | Customer text only via `st.text` |
@@ -214,6 +255,16 @@ Sending → Needs Review) · `followup_sending_at` · `followup_message_id` ·
 (CHECK ≥ 0). One row per day; incremented by a single conditional `UPDATE` inside a
 `BEGIN IMMEDIATE` transaction, so concurrent sessions cannot exceed `GEMINI_DAILY_LIMIT`.
 
+### What the schema does not store
+
+No deal values, payments, invoices or won/lost outcomes, and no history of status transitions
+(only the latest logged status change per lead can be derived from `activity_logs`). Therefore
+**revenue and conversion rate are not calculated anywhere**. The smallest safe change to enable
+them (not implemented) would be three optional additive `leads` columns — `deal_outcome`
+(Won/Lost), `deal_value_inr`, `closed_at` — set only when an admin closes a lead, with existing
+leads left unknown. Lead `source` is `form` or `chat`; Growth Audit contact requests are stored
+as `form` and identified only in the activity log.
+
 ## 6. Security and reliability
 
 | Concern | Design |
@@ -228,6 +279,10 @@ Sending → Needs Review) · `followup_sending_at` · `followup_message_id` ·
 | Email | Validated recipients, STARTTLS, 10 s timeout. Nothing is sent automatically except the two notifications on a new lead; follow-ups require owner approval and are claimed atomically so they send at most once. A send interrupted by an app stop stays `Sending`; after 5 minutes an admin can move it to `Needs Review` (never resent automatically) and record whether it was delivered, using the stored Message-ID. |
 | Human handoff | The specialist form opens in an `st.dialog` (inline fallback if dialogs are unavailable). A handoff record is created only after valid name and email are submitted; assistant replies never claim the request was already sent. |
 | AI availability | 30 s Gemini timeout; errors and malformed output degrade to safe replies. A missing key is reported honestly instead of pretending to answer. |
+| AI report validation | Every toolkit/admin report uses a Pydantic schema plus content checks (sections, grounding of money amounts, no guarantees, consistency with deterministic results); failures show the deterministic result and an honest message, never a substitute. Per-tool session caps on top of the global daily limit. |
+| Data minimisation | The dashboard never loads every full lead (`get_all_leads` is forbidden by tests): slim `get_lead_list()` and `get_lead_analysis_rows()` (derived facts only, no names/contacts/free text); `get_lead()` for one lead in the inspector or on *Generate AI insights*. Pipeline cards, analytics and the Lead Intelligence table show no names or contact details. |
+| Personal data and Gemini | Lead insights receive only `anonymized_context()` (no names, emails, phones, company names, references; free text scrubbed). Public tools never ask for contact details before showing results. |
+| Lead mutation | Only explicit admin actions change leads (inspector, pipeline status change with confirmation). Scoring, analytics and AI insights are read-only; nothing triggers emails or follow-ups automatically. |
 
 ## 7. Deployment notes
 
@@ -239,11 +294,14 @@ PostgreSQL) — the module boundary already isolates all SQL.
 
 ## 8. Verification status
 
-* **Automated tests:** 489 offline tests (pytest + Streamlit `AppTest`) with mocked Gemini and
-  SMTP, temporary databases, blocked real SMTP connections and a guard that fails the run if
-  the live database file changes.
-* **Externally verified:** a real Gemini request with the structured response schema
-  succeeded; AI-generated drafts were produced in local use.
-* **Not yet verified externally:** real SMTP delivery (SMTP not configured), the handoff
-  dialog in a real browser, and price replacement and usage limits against real Gemini replies.
-* **Deployment:** not deployed yet.
+* **Automated tests:** 788 offline tests (pytest + Streamlit `AppTest`) with fake Gemini clients,
+  blocked SMTP, temporary databases and a guard that fails the run if the live database changes.
+* **Real Gemini (one request each, fictional data, temporary databases):** assistant replies
+  (Phase 6C), Growth Audit report and Marketing strategy accepted; Lead insights accepted with no
+  personal identifier in the request or response, but its draft contained a promise the later
+  hardening rejects (not re-verified live); Automation report — two live responses were rejected
+  by rules that were then corrected; both pass the current rules offline, but no live response has
+  been accepted end to end under the final rules.
+* **Browser:** headless Chrome at 390 / 768 / 1440 px on temporary databases (Gemini and SMTP off).
+* **Not verified:** real SMTP delivery (not configured); other Python versions.
+* **Deployment:** the toolkit features on `phase1-growth-toolkit` are not deployed.

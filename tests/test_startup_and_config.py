@@ -15,7 +15,7 @@ from streamlit.testing.v1 import AppTest
 from app import config
 from app import database as db
 from app.config import Config
-from tests.conftest import MAIN_SCRIPT
+from tests.conftest import MAIN_SCRIPT, start_on_assistant
 
 
 def _counts() -> list[int]:
@@ -170,10 +170,10 @@ def test_concurrent_initialisation_runs_once(tmp_path: Path, monkeypatch, init_c
 
 
 def test_app_reruns_do_not_reinitialise(isolated_db: Path, init_calls) -> None:
-    at = AppTest.from_file(MAIN_SCRIPT, default_timeout=60).run()
+    at = start_on_assistant()
     for _ in range(3):
         at.button(key="btn_clear_chat").click().run()
-    other_visitor = AppTest.from_file(MAIN_SCRIPT, default_timeout=60).run()
+    other_visitor = start_on_assistant()
     assert len(init_calls) == 1 and not at.exception and not other_visitor.exception
     assert _counts() == [3, 5, 1]
 

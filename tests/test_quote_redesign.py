@@ -13,7 +13,7 @@ from app import database as db
 from app import main as app_main
 from app import ui_theme
 from app.catalog import BUDGET_CHOICES, SERVICE_CHOICES, TIMELINE_CHOICES
-from tests.conftest import MAIN_SCRIPT
+from tests.conftest import MAIN_SCRIPT, start_on_assistant
 
 NO_NEW_PROMISES = ("guarantee", "price", "proposal has been sent", "already reviewed",
                    "instant", "immediately", "within 1 hour", "same day")
@@ -21,7 +21,7 @@ NO_NEW_PROMISES = ("guarantee", "price", "proposal has been sent", "already revi
 
 @pytest.fixture
 def quote(isolated_db: Path) -> AppTest:
-    at = AppTest.from_file(MAIN_SCRIPT, default_timeout=60).run()
+    at = start_on_assistant()
     at.sidebar.radio[0].set_value("Get a Quote / Consultation").run()
     return at
 
@@ -75,7 +75,7 @@ def test_validation_and_submission_unchanged(quote: AppTest) -> None:
 
 
 def test_assistant_to_quote_prefill_still_works(isolated_db: Path) -> None:
-    at = AppTest.from_file(MAIN_SCRIPT, default_timeout=60).run()
+    at = start_on_assistant()
     at.session_state[app_main.DETAILS_KEY] = {**at.session_state[app_main.DETAILS_KEY],
                                               "name": "Prefilled Person",
                                               "service_interest": "Workflow & CRM Automation"}

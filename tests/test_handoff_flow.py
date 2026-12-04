@@ -20,7 +20,7 @@ from app.agent import (
     finalize_handoff_reply,
 )
 from app.conversation import parse_context
-from tests.conftest import MAIN_SCRIPT, TEST_ADMIN_PASSWORD
+from tests.conftest import MAIN_SCRIPT, TEST_ADMIN_PASSWORD, start_on_assistant
 
 REQUEST = "I want to speak with a human specialist. Please connect me to your team."
 REASON = "Customer requested to speak with a human specialist."
@@ -76,7 +76,7 @@ def escalated(isolated_db: Path, monkeypatch: pytest.MonkeyPatch) -> AppTest:
                             reply=MISLEADING_REPLY, needs_human_handoff=True,
                             escalation_reason=REASON, intent="human_request",
                             conversation_summary="Customer wants to talk to a specialist."))
-    at = AppTest.from_file(MAIN_SCRIPT, default_timeout=60).run()
+    at = start_on_assistant()
     at.chat_input[0].set_value(REQUEST).run()
     return at
 

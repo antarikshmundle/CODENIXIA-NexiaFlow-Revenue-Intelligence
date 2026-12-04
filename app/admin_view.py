@@ -28,6 +28,8 @@ from app.automation import (
 from app.command_center import render_command_center
 from app.config import Config, admin_password_problem
 from app.conversation import parse_context
+from app.lead_intel_ui import render_lead_intelligence
+from app.pipeline_ui import render_sales_analytics, render_sales_pipeline
 from app.recovery_ui import render_revenue_recovery
 from app.revenue_ai import FOLLOWUP_SCENARIOS, RevenueAI
 from app.scorer import (
@@ -589,8 +591,10 @@ def render_admin_view() -> None:
         recovery_inputs, recovery_error = None, type(exc).__name__
 
     _render_kpis(kpis)
-    tab_center, tab_recovery, tab_leads, tab_handoffs, tab_activity = st.tabs(
-        ["Command Center", "Revenue Recovery", "📋 Leads", "🙋 Handoffs", "📜 Activity"])
+    (tab_center, tab_recovery, tab_leads, tab_handoffs, tab_activity, tab_intel, tab_pipeline,
+     tab_analytics) = st.tabs(
+        ["Command Center", "Revenue Recovery", "📋 Leads", "🙋 Handoffs", "📜 Activity",
+         "Lead Intelligence", "Sales Pipeline", "Sales Analytics"])
     with tab_center:
         references = {lead["id"]: lead.get("reference_code") or f"#{lead['id']}" for lead in leads}
         render_command_center(cc_kpis, priority, activities, references, leads)
@@ -615,3 +619,11 @@ def render_admin_view() -> None:
                          column_config=_ACTIVITY_COLUMN_CONFIG)
         else:
             st.caption("No activity has been logged yet.")
+    events = recovery_inputs.get("events") if recovery_inputs else None
+    # Authenticated admins only: this function returned above otherwise.
+    with tab_intel:
+        render_lead_intelligence(handoffs, events)
+    with tab_pipeline:
+        render_sales_pipeline(handoffs, events)
+    with tab_analytics:
+        render_sales_analytics(handoffs, events)

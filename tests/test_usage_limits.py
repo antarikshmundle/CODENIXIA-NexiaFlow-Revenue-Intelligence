@@ -18,7 +18,7 @@ from app.agent import BusinessAssistant
 from app.config import Config
 from app.gemini_support import LIMIT_REACHED_REPLY, reserve_gemini_request
 from app.revenue_ai import RevenueAI
-from tests.conftest import MAIN_SCRIPT
+from tests.conftest import MAIN_SCRIPT, start_on_assistant
 
 
 # --------------------------------------------------------------------------------------------
@@ -158,7 +158,7 @@ def _chat(at: AppTest, message: str) -> str:
 
 def test_ui_session_limit(live_like_assistant, monkeypatch) -> None:
     monkeypatch.setattr(Config, "GEMINI_SESSION_LIMIT", 2)
-    at = AppTest.from_file(MAIN_SCRIPT, default_timeout=60).run()
+    at = start_on_assistant()
     assert _chat(at, "one") == "Happy to help!" and _chat(at, "two") == "Happy to help!"
     assert _chat(at, "three") == LIMIT_REACHED_REPLY
     assert len(live_like_assistant.calls) == 2
@@ -170,9 +170,9 @@ def test_ui_session_limit(live_like_assistant, monkeypatch) -> None:
 
 def test_ui_daily_limit_across_sessions(live_like_assistant, monkeypatch) -> None:
     monkeypatch.setattr(Config, "GEMINI_DAILY_LIMIT", 1)
-    first = AppTest.from_file(MAIN_SCRIPT, default_timeout=60).run()
+    first = start_on_assistant()
     assert _chat(first, "hello") == "Happy to help!"
-    second = AppTest.from_file(MAIN_SCRIPT, default_timeout=60).run()   # another visitor
+    second = start_on_assistant()   # another visitor
     assert _chat(second, "hello") == LIMIT_REACHED_REPLY
     assert len(live_like_assistant.calls) == 1
 

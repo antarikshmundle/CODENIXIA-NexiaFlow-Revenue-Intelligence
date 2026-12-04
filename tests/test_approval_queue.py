@@ -177,7 +177,8 @@ def test_command_center_tables_tabs_and_workflow_keys_unchanged(every_status) ->
     assert list(at.table[1].value.columns) == ["When", "Event", "Result", "Lead", "Logged as"]
     top = [t.label for t in at.tabs if t.label not in
            ("Qualification", "Details & conversation", "Proposal", "Follow-up", "Activity")]
-    assert top == ["Command Center", "Revenue Recovery", "📋 Leads", "🙋 Handoffs", "📜 Activity"]
+    assert top == ["Command Center", "Revenue Recovery", "📋 Leads", "🙋 Handoffs", "📜 Activity",
+                   "Lead Intelligence", "Sales Pipeline", "Sales Analytics"]
     lead_id = at.selectbox(key="inspect_lead_id").value
     for key in (f"gen_followup_{lead_id}", f"approve_followup_{lead_id}", f"send_followup_{lead_id}"):
         assert at.button(key=key) is not None                           # still in the inspector

@@ -13,7 +13,7 @@ from app import database as db
 from app import main as app_main
 from app.catalog import NOT_SPECIFIED, SELECT_SERVICE
 from app.validation import MIN_REQUIREMENTS
-from tests.conftest import MAIN_SCRIPT
+from tests.conftest import MAIN_SCRIPT, start_on_assistant
 
 SAMPLE_KEYS = ["sample_0", "sample_1", "sample_2"]
 # AppTest lists widgets column by column (left column, then right) — the form's two-column
@@ -44,12 +44,12 @@ def _samples_expander(at: AppTest):
 
 @pytest.fixture
 def chat(isolated_db: Path) -> AppTest:
-    return AppTest.from_file(MAIN_SCRIPT, default_timeout=60).run()
+    return start_on_assistant()
 
 
 @pytest.fixture
 def quote(isolated_db: Path) -> AppTest:
-    at = AppTest.from_file(MAIN_SCRIPT, default_timeout=60).run()
+    at = start_on_assistant()
     at.sidebar.radio[0].set_value("Get a Quote / Consultation").run()
     return at
 
@@ -169,7 +169,7 @@ def test_submission_persists_and_confirmation_is_above_the_form(quote: AppTest) 
 
 
 def test_all_three_views_render(isolated_db: Path) -> None:
-    at = AppTest.from_file(MAIN_SCRIPT, default_timeout=60).run()
+    at = start_on_assistant()
     for view in ("AI Business Assistant", "Get a Quote / Consultation", "Admin Dashboard"):
         at.sidebar.radio[0].set_value(view).run()
         assert not at.exception
